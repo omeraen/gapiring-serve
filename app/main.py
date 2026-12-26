@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -6,8 +5,8 @@ from email.message import Message
 from time import perf_counter
 from uuid import uuid4
 
+import anyio
 from fastapi import FastAPI, Request
-from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -31,27 +30,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     async def load() -> None:
         started = perf_counter()
         try:
-            engine = await run_in_threadpool(SpeechEngine)
-            worker = SynthesisWorker(engine, buffer_size=settings.buffer_size)
+            engine = await anyio.to_thread.run_sync(SpeechEngine)
+            if tasks.cancel_scope.cancel_called:
+                return
+            worker = SynthesisWorker(engine, buffer_size=settings.buffer_size, tasks=tasks)
             document_voices(app, worker.voices)
         except Exception:
             logger.exception("Failed to initialize the speech model")
             return
-        tasks.create_task(worker.run())
         app.state.worker = worker
         logger.info("Speech model loaded and warmed up in %.3f s", perf_counter() - started)
 
-    async with asyncio.TaskGroup() as tasks:
-        loader = tasks.create_task(load())
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(load)
         try:
             yield
         finally:
-            await loader
-            worker = app.state.worker
             app.state.worker = None
             app.openapi_schema = None
-            if worker is not None:
-                await worker.close()
+            tasks.cancel()
 
 
 def is_json(request: Request) -> bool:

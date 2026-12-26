@@ -1,27 +1,22 @@
-from __future__ import annotations
-
-import asyncio
-from collections import OrderedDict
+import traceback
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 
 import anyio
+from anyio.abc import TaskGroup
+from anyio.streams.memory import MemoryObjectSendStream
 
 from app.core.engine import SpeechEngine
-from app.core.queue import SynthesisJob
-from app.errors import SynthesisFailed
+from app.errors import InvalidText, SynthesisFailed
 from app.schemas import SpeechRequest
 
 
 class SynthesisWorker:
-    def __init__(self, engine: SpeechEngine, buffer_size: int) -> None:
+    def __init__(self, engine: SpeechEngine, buffer_size: int, tasks: TaskGroup) -> None:
         self._engine = engine
         self._buffer_size = buffer_size
-        # asyncio.Queue cannot remove a disconnected client from the middle.
-        self._pending: OrderedDict[SynthesisJob, None] = OrderedDict()
-        self._ready = asyncio.Event()
-        self._active: SynthesisJob | None = None
-        self._closed = False
+        self._tasks = tasks
+        self._limiter = anyio.CapacityLimiter(1)
 
     @property
     def voices(self) -> tuple[str, ...]:
@@ -29,61 +24,63 @@ class SynthesisWorker:
 
     @asynccontextmanager
     async def stream(self, payload: SpeechRequest) -> AsyncGenerator[AsyncIterator[bytes], None]:
-        if self._closed:
+        if self._tasks.cancel_scope.cancel_called:
             raise SynthesisFailed("The synthesis worker has stopped.")
 
         sender, receiver = anyio.create_memory_object_stream[bytes](self._buffer_size)
-        job = SynthesisJob(payload, sender)
-        self._pending[job] = None
-        self._ready.set()
+        producer = self._tasks.start_soon(self._synthesize, payload, sender)
+
+        async def blocks() -> AsyncIterator[bytes]:
+            async for block in receiver:
+                yield block
+            try:
+                error = await producer
+            except anyio.TaskCancelled as exc:
+                raise SynthesisFailed("Speech synthesis was interrupted.") from exc
+            if error is None:
+                return
+
+            # Keep the traceback for logging without retaining the model inputs.
+            traceback.clear_frames(error.__traceback__)
+            if isinstance(error, (InvalidText, SynthesisFailed)):
+                raise error
+            raise SynthesisFailed("Speech synthesis failed.") from error
+
         with receiver:
             try:
-                yield job.blocks(receiver)
+                yield blocks()
             finally:
-                self._pending.pop(job, None)
-                job.cancel()
+                producer.cancel()
 
-    async def run(self) -> None:
-        try:
-            while not self._closed:
-                if not self._pending:
-                    self._ready.clear()
-                    await self._ready.wait()
-                    continue
+    async def _synthesize(
+        self, payload: SpeechRequest, sender: MemoryObjectSendStream[bytes]
+    ) -> Exception | None:
+        with sender:
+            try:
+                # Keep the model slot until the thread exits, even on disconnect.
+                await anyio.to_thread.run_sync(
+                    self._produce, payload, sender, limiter=self._limiter, abandon_on_cancel=False
+                )
+            except Exception as exc:  # noqa: BLE001
+                # A failed request must not cancel the other tasks in the lifespan group.
+                return exc
+        return None
 
-                self._active, _ = self._pending.popitem(last=False)
-                try:
-                    await anyio.to_thread.run_sync(self._produce, self._active)
-                except Exception as exc:
-                    if not self._active.cancelled.is_set():
-                        self._active.error = exc
-                self._active.output.close()
-                self._active = None
-        finally:
-            await self.close()
-
-    def _produce(self, job: SynthesisJob) -> None:
-        chunks = self._engine.stream(job.payload)
+    def _produce(self, payload: SpeechRequest, sender: MemoryObjectSendStream[bytes]) -> None:
+        chunks = self._engine.stream(payload)
         emitted = False
         try:
-            while not job.cancelled.is_set():
+            while True:
+                anyio.from_thread.check_cancelled()
                 chunk = next(chunks, None)
                 if chunk is None:
                     if not emitted:
                         raise SynthesisFailed("The model returned no audio.")
                     return
                 if chunk:
-                    anyio.from_thread.run(job.output.send, chunk)
+                    anyio.from_thread.check_cancelled()
+                    anyio.from_thread.run(sender.send, chunk)
                     emitted = True
         finally:
             if close := getattr(chunks, "close", None):
                 close()
-
-    async def close(self) -> None:
-        self._closed = True
-        if self._active is not None:
-            self._active.cancel()
-        for job in self._pending:
-            job.cancel()
-        self._pending.clear()
-        self._ready.set()
