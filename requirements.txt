@@ -7,6 +7,8 @@ uvicorn==0.58.0
 
 # Build from the Gapiring 0.2.1 source with patches/gapiring-0.2.1.patch.
 ./dist/gapiring-0.2.1-py3-none-any.whl
+# Extend the flow graph in memory to keep latent frames on CUDA.
+onnx==1.23.2
 onnxruntime-gpu==1.26.0
 numpy==2.4.6
 # Gapiring 0.2.1 calls Tokenizer.encode, which was removed in tokenizers 1.0.

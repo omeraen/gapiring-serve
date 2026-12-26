@@ -30,8 +30,15 @@ def _register_arena(limit_bytes: int) -> None:
     memory = ort.OrtMemoryInfo(
         "Cuda", ort.OrtAllocatorType.ORT_ARENA_ALLOCATOR, 0, ort.OrtMemType.DEFAULT
     )
-    # kSameAsRequested avoids rounding each arena extension up to a power of two.
-    arena = ort.OrtArenaCfg({"max_mem": limit_bytes, "arena_extend_strategy": 1})
+    # Each K/V tensor grows by 4 KiB per frame. Exact-size extensions strand
+    # smaller blocks. Grow in larger regions and split off reusable tails.
+    arena = ort.OrtArenaCfg(
+        {
+            "max_mem": limit_bytes,
+            "arena_extend_strategy": 0,  # kNextPowerOfTwo
+            "max_dead_bytes_per_chunk": 64 * 1024,
+        }
+    )
     ort.create_and_register_allocator_v2("CUDAExecutionProvider", memory, {}, arena)
 
 

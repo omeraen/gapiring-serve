@@ -1,25 +1,19 @@
 diff --git a/pyproject.toml b/pyproject.toml
 --- a/pyproject.toml
 +++ b/pyproject.toml
-@@ -11,7 +11,7 @@ requires-python = ">=3.10"
- license = {file = "LICENSE"}
- classifiers = ["License :: OSI Approved :: MIT License", "Programming Language :: Python :: 3", "Topic :: Multimedia :: Sound/Audio :: Speech"]
+@@ -13,3 +13,3 @@ classifiers = ["License :: OSI Approved :: MIT License", "Programming Language :
  keywords = ["tts", "text-to-speech", "uzbek", "onnx", "edge"]
 -dependencies = ["numpy", "onnxruntime>=1.23", "tokenizers", "huggingface_hub"]
-+dependencies = ["numpy", "onnxruntime-gpu>=1.23", "tokenizers", "huggingface_hub"]
- 
- [project.scripts]
- gapiring = "gapiring.cli:main"
++dependencies = ["numpy", "onnx>=1.17", "onnxruntime-gpu>=1.23", "tokenizers", "huggingface_hub"]
+
 diff --git a/src/gapiring/__init__.py b/src/gapiring/__init__.py
 --- a/src/gapiring/__init__.py
 +++ b/src/gapiring/__init__.py
-@@ -106,5 +106,5 @@ class Gapiring:
-     def __init__(self, model: str | None = None, *, precision: str | None = None, threads: int = 2, dictionary: bool | None = None,
+@@ -107,3 +107,3 @@ class Gapiring:
                   normalize: str | None = "literary", path: str | Path | None = None, revision: str | None = None, token: str | None = None,
 -                 repo_id: str | None = None):
 +                 repo_id: str | None = None, session_options):
          if path and repo_id:
-             raise ValueError("give path or repo_id, not both")
 @@ -137,3 +137,3 @@ class Gapiring:
              raise FileNotFoundError(f"no voices (voices/*.npy) in {folder}")
 -        self._tts = PocketONNX(folder, threads=threads, suffix=suffix, normalize=normalize)
@@ -28,30 +22,187 @@ diff --git a/src/gapiring/__init__.py b/src/gapiring/__init__.py
 diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 --- a/src/gapiring/engine.py
 +++ b/src/gapiring/engine.py
-@@ -145,4 +145,4 @@
+@@ -144,5 +144,53 @@ def split_text(text: str, limit: int = 150, hard: int = 240) -> list[str]:
+
++def _streaming_flow(path: Path, dim: int) -> bytes:
++    """Select seeded noise and assemble the next decoder chunk inside the FP32 flow graph."""
++    import onnx
++    from onnx import TensorProto, helper
++
++    model = onnx.load(path)
++    graph = model.graph
++    direction, = graph.output
++    # Replace the original per-step x input with one row from the noise table.
++    graph.input.remove(next(value for value in graph.input if value.name == "x"))
++    graph.input.extend([
++        helper.make_tensor_value_info("noise", TensorProto.FLOAT, ["steps", dim]),
++        helper.make_tensor_value_info("step", TensorProto.INT64, [1]),
++        helper.make_tensor_value_info("pending", TensorProto.FLOAT, [1, "frames", dim]),
++    ])
++    graph.node.insert(0, helper.make_node("Gather", ["noise", "step"], ["x"], axis=0))
++    graph.initializer.append(helper.make_tensor("step_increment", TensorProto.INT64, [1], [1]))
++    graph.initializer.append(helper.make_tensor("frame_axis", TensorProto.INT64, [1], [1]))
++    graph.node.extend([
++        helper.make_node("Add", ["x", direction.name], ["next_latent"]),
++        helper.make_node("Unsqueeze", ["next_latent", "frame_axis"], ["sequence"]),
++        helper.make_node("Concat", ["pending", "sequence"], ["latents"], axis=1),
++        helper.make_node("Add", ["step", "step_increment"], ["next_step"]),
++    ])
++    del graph.output[:]
++    graph.output.extend([
++        helper.make_tensor_value_info("sequence", TensorProto.FLOAT, [1, 1, dim]),
++        helper.make_tensor_value_info("latents", TensorProto.FLOAT, [1, "frames_out", dim]),
++        helper.make_tensor_value_info("next_step", TensorProto.INT64, [1]),
++    ])
++    return model.SerializeToString()
++
++
++def _run_bound(session: ort.InferenceSession, inputs: dict[str, ort.OrtValue],
++               outputs: dict[str, str], manifest=(), states=()) -> list[ort.OrtValue]:
++    """Bind in manifest order. ORT allocates fresh outputs as the caches grow."""
++    io = session.io_binding()
++    for name, value in inputs.items():
++        io.bind_ortvalue_input(name, value)
++    for name, device in outputs.items():
++        io.bind_output(name, device)
++    for spec, state in zip(manifest, states, strict=True):
++        io.bind_ortvalue_input(spec["input_name"], state)
++        io.bind_output(spec["output_name"], "cuda")
++    session.run_with_iobinding(io)
++    return io.get_outputs()
++
++
  class PocketONNX:
 -    def __init__(self, bundle: str | Path, threads: int = 2, suffix: str = "", lexicon: str | Path | None = None,
 -                 normalize: str | None = None):
 +    def __init__(self, bundle: str | Path, session_options: ort.SessionOptions, threads: int = 2, suffix: str = "",
 +                 lexicon: str | Path | None = None, normalize: str | None = None):
          from tokenizers import Tokenizer
-@@ -163,5 +163,5 @@ class PocketONNX:
-         self.dir = Path(bundle)
+@@ -164,3 +212,3 @@ class PocketONNX:
          self.meta = json.loads((self.dir / "bundle.json").read_text())
 -        opt = ort.SessionOptions()
 +        opt = session_options
          opt.intra_op_num_threads, opt.inter_op_num_threads = threads, 1
-         opt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-@@ -170,7 +170,11 @@ class PocketONNX:
-             path = next((p for s in (suffix, "", "_int8") if (p := self.dir / f"{name}{s}.onnx").exists()), None)
-             if path is None:
+@@ -172,28 +220,48 @@ class PocketONNX:
                  raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
 -            return ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
-+            ort_session = ort.InferenceSession(str(path), opt, providers=["CUDAExecutionProvider"])
++            source = _streaming_flow(path, self.meta["latent_dim"]) if name == "flow_lm_flow" else str(path)
++            ort_session = ort.InferenceSession(source, opt, providers=["CUDAExecutionProvider"])
 +            if "CUDAExecutionProvider" not in ort_session.get_providers():
 +                raise RuntimeError("CUDA execution provider is unavailable")
 +            ort_session.disable_fallback()
 +            return ort_session
- 
+
          self.text_cond, self.main, self.flow, self.dec = (session(n) for n in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"))
          self.tok = Tokenizer.from_file(str(self.dir / "tokenizer.json"))
+         self.ldim, self.dim = self.meta["latent_dim"], self.meta["conditioning_dim"]
+-        self.voices: dict[str, list[np.ndarray]] = {}
++        self.voices: dict[str, list[ort.OrtValue]] = {}
++        # Shared read-only inputs. Each stream gets its own output OrtValues.
++        self._empty_seq = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.ldim], np.float32, "cuda")
++        self._empty_text = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.dim], np.float32, "cuda")
++        self._bos = ort.OrtValue.ortvalue_from_numpy(np.full((1, 1, self.ldim), np.nan, np.float32), "cuda")
++        self._s0 = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, 1), np.float32), "cuda")
++        self._s1 = ort.OrtValue.ortvalue_from_numpy(np.ones((1, 1), np.float32), "cuda")
++        self._first_step = ort.OrtValue.ortvalue_from_numpy(np.zeros(1, np.int64), "cuda")
++        self._initial_main = self._init(self.meta["flow_lm_state_manifest"])
++        self._initial_dec = self._init(self.meta["mimi_state_manifest"])
+
+     @staticmethod
+-    def _init(manifest: list[dict]) -> list[np.ndarray]:
++    def _init(manifest: list[dict]) -> list[ort.OrtValue]:
+         out = []
+         for m in manifest:
+             dtype = {"float32": np.float32, "int64": np.int64, "bool": np.bool_}[m["dtype"]]
+-            out.append(np.ones(m["shape"], dtype) if m["fill"] == "ones" else np.zeros(m["shape"], dtype))
++            if 0 in m["shape"]:
++                out.append(ort.OrtValue.ortvalue_from_shape_and_type(m["shape"], dtype, "cuda"))
++            else:
++                # Nonempty buffers need explicit zeros or ones before the first step.
++                initial = np.full(m["shape"], m["fill"] == "ones", dtype=dtype)
++                out.append(ort.OrtValue.ortvalue_from_numpy(initial, "cuda"))
+         return out
+
+-    def _main(self, sequence: np.ndarray, text_emb: np.ndarray, states: list[np.ndarray]):
+-        feed = {"sequence": sequence, "text_embeddings": text_emb}
+-        feed.update({m["input_name"]: s for m, s in zip(self.meta["flow_lm_state_manifest"], states)})
+-        cond, eos, *new = self.main.run(None, feed)
+-        return cond, float(eos.reshape(-1)[0]), new
++    def _main(self, sequence: ort.OrtValue, text_emb: ort.OrtValue, states: list[ort.OrtValue]):
++        cond, eos, *new = _run_bound(
++            self.main, {"sequence": sequence, "text_embeddings": text_emb},
++            {"conditioning": "cuda", "eos_logit": "cpu"}, self.meta["flow_lm_state_manifest"], states,
++        )
++        return cond, eos.numpy().item(), new
+
+-    def voice_state(self, voice: str) -> list[np.ndarray]:
++    def voice_state(self, voice: str) -> list[ort.OrtValue]:
+         """The voice's conditioning (precomputed from its fixed clip, voices/<voice>.npy) run through the backbone once."""
+         if voice not in self.voices:
+             emb = np.load(self.dir / "voices" / f"{voice}.npy").astype(np.float32)
+-            _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self._init(self.meta["flow_lm_state_manifest"]))
++            _, _, st = self._main(self._empty_seq, ort.OrtValue.ortvalue_from_numpy(emb, "cuda"), self._initial_main)
+             self.voices[voice] = st
+@@ -234,38 +302,43 @@ class PocketONNX:
+         ids = self.tokens(text, tags, prepared)
+-        emb = self.text_cond.run(None, {"token_ids": np.array([ids], np.int64)})[0]
+-        _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self.voice_state(voice))
++        tokens = ort.OrtValue.ortvalue_from_numpy(np.array([ids], np.int64), "cuda")
++        emb, = _run_bound(self.text_cond, {"token_ids": tokens}, {"text_embeddings": "cuda"})
++        _, _, st = self._main(self._empty_seq, emb, self.voice_state(voice))
+         max_gen = int((len(ids) / m["tokens_per_second_estimate"] + m["gen_seconds_padding"]) * m["frame_rate"])
++        # Drawing full rows up front preserves the seed and needs one upload per piece.
++        noise = ort.OrtValue.ortvalue_from_numpy(
++            (rng.standard_normal((max_gen, self.ldim)) * std).astype(np.float32), "cuda",
++        )
++        noise_step = self._first_step
+         after = (3 if len(text.split()) <= 4 else 1) + 2
+-        dstate = self._init(m["mimi_state_manifest"])
+-        seq = np.full((1, 1, self.ldim), np.nan, np.float32)
+-        empty = np.zeros((1, 0, self.dim), np.float32)
+-        s0, s1 = np.zeros((1, 1), np.float32), np.ones((1, 1), np.float32)
+-        pending, eos_step, first = [], None, True
++        dstate = self._initial_dec
++        seq, pending = self._bos, self._empty_seq
++        eos_step, first = None, True
+
+         def decode(latents):
+             nonlocal dstate
+-            feed = {"latent": np.concatenate(latents, axis=1)}
+-            feed.update({x["input_name"]: s for x, s in zip(m["mimi_state_manifest"], dstate)})
+-            audio, *dstate = self.dec.run(None, feed)
+-            return audio.reshape(-1)
++            audio, *dstate = _run_bound(
++                self.dec, {"latent": latents}, {"audio": "cpu"}, m["mimi_state_manifest"], dstate,
++            )
++            return audio.numpy().reshape(-1)
+
+         for step in range(max_gen):
+-            cond, eos, st = self._main(seq, empty, st)
++            cond, eos, st = self._main(seq, self._empty_text, st)
+             if eos > m["eos_threshold"] and eos_step is None and step >= m["min_frames_before_eos"]:
+                 eos_step = step
+             if eos_step is not None and step >= eos_step + after:
+                 break
+-            noise = (rng.standard_normal((1, self.ldim)) * std).astype(np.float32)
+-            latent = noise + self.flow.run(None, {"c": cond, "s": s0, "t": s1, "x": noise})[0]
+-            seq = latent[:, None, :]
+-            pending.append(seq)
+-            if first or len(pending) >= chunk_frames:
++            seq, pending, noise_step = _run_bound(
++                self.flow,
++                {"c": cond, "s": self._s0, "t": self._s1, "noise": noise, "step": noise_step, "pending": pending},
++                {"sequence": "cuda", "latents": "cuda", "next_step": "cuda"},
++            )
++            if first or pending.shape()[1] >= chunk_frames:
+                 audio = decode(pending)
+-                pending = []
++                pending = self._empty_seq
+                 if first:
+                     n = min(m["fade_in_samples"], len(audio))
+                     audio[:n] *= np.linspace(0, 1, m["fade_in_samples"], dtype=np.float32)[:n]
+                     first = False
+                 yield audio
+-        if pending:
++        if pending.shape()[1]:
+             yield decode(pending)

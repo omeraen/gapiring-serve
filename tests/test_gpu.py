@@ -1,8 +1,14 @@
 import ctypes
+from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
+import onnx
+import onnxruntime as ort
 import pytest
 from fastapi.testclient import TestClient
+from gapiring.engine import _streaming_flow
+from onnx import TensorProto, helper
 from pydantic import ValidationError
 
 from app.config import Settings
@@ -10,6 +16,35 @@ from app.core import gpu
 from app.main import app
 
 from .conftest import FakeGapiring, wait_ready
+
+
+def test_streaming_flow_adds_noise_and_appends_frames(tmp_path: Path) -> None:
+    # A tiny flow model with a known direction lets us test the rewrite without a GPU.
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["c"], ["flow_dir"])],
+        "flow",
+        [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 2]) for name in ("c", "x")],
+        [helper.make_tensor_value_info("flow_dir", TensorProto.FLOAT, [1, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    path = tmp_path / "flow_lm_flow.onnx"
+    original = model.SerializeToString()
+    path.write_bytes(original)
+    session = ort.InferenceSession(_streaming_flow(path, 2), providers=["CPUExecutionProvider"])
+    assert path.read_bytes() == original
+
+    noise = np.array([[1, -2], [3, -1], [5, -6]], np.float32)
+    index = np.array([0], np.int64)
+    pending = np.empty((1, 0, 2), np.float32)
+    for step in range(len(noise)):
+        direction = np.array([[step, 3]], np.float32)
+        frame, chunk, index = session.run(
+            None, {"c": direction, "noise": noise, "step": index, "pending": pending}
+        )
+        np.testing.assert_array_equal(frame, (noise[step] + direction)[:, None, :])
+        np.testing.assert_array_equal(chunk, np.concatenate([pending, frame], axis=1))
+        np.testing.assert_array_equal(index, [step + 1])
+        pending = chunk
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "-0.1", "1.01", "NaN", "inf", "25%"])
@@ -75,6 +110,8 @@ def test_shared_arena_uses_total_visible_memory(monkeypatch: pytest.MonkeyPatch)
         assert provider == "CUDAExecutionProvider"
         assert memory.name == "Cuda" and memory.device_id == 0
         assert arena.max_mem == 8 * 1024**3 - (8 * 1024**3 // 10)
+        assert arena.arena_extend_strategy == 0
+        assert arena.max_dead_bytes_per_chunk == 64 * 1024
         gpu.cuda_session_options(0.25)
         gpu.cuda_session_options(0.5)
         assert register.call_count == 3

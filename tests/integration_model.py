@@ -6,10 +6,53 @@ import time
 import wave
 
 import numpy as np
+import onnxruntime as ort
+import pytest
 
+from app.config import Settings
+from app.core.engine import SpeechEngine
 from app.main import app
+from app.schemas import SpeechRequest
 
 from .conftest import DATA, POSTS, live_server, wait_ready
+
+
+def test_cuda_intermediates_and_stream_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = set()
+    bind = ort.IOBinding.bind_ortvalue_input
+    run = ort.InferenceSession.run_with_iobinding
+    as_numpy = ort.OrtValue.numpy
+
+    def check_input(binding: ort.IOBinding, name: str, value: ort.OrtValue) -> None:
+        assert value.device_name().lower() == "cuda", name
+        bind(binding, name, value)
+
+    def check_outputs(session: ort.InferenceSession, binding: ort.IOBinding) -> None:
+        run(session, binding)
+        for spec, value in zip(session.get_outputs(), binding.get_outputs(), strict=True):
+            device = "cpu" if spec.name in {"audio", "eos_logit"} else "cuda"
+            assert value.device_name().lower() == device, spec.name
+            seen.add(spec.name)
+
+    def host_only(value: ort.OrtValue) -> np.ndarray:
+        assert value.device_name().lower() == "cpu"
+        return as_numpy(value)
+
+    monkeypatch.setattr(ort.IOBinding, "bind_ortvalue_input", check_input)
+    monkeypatch.setattr(ort.InferenceSession, "run_with_iobinding", check_outputs)
+    monkeypatch.setattr(ort.OrtValue, "numpy", host_only)
+    engine = SpeechEngine(Settings().gpu_mem)
+    request = SpeechRequest(**(DATA | {"text": "Salom! Sizga qanday yordam beray?"}))
+    expected = list(engine.stream(request))
+    assert {"text_embeddings", "conditioning", "sequence", "latents", "next_step", "audio"} <= seen
+    assert len(expected[0]) == 1920 * 2
+    assert all(len(block) == 3 * 1920 * 2 for block in expected[1:-1])
+
+    # Cancelling a stream must leave the cached voice and decoder initial state intact.
+    partial = engine.stream(request)
+    assert next(partial) == expected[0]
+    partial.close()
+    assert list(engine.stream(request)) == expected
 
 
 def test_local_fp32_over_http() -> None:
