@@ -13,7 +13,14 @@ diff --git a/pyproject.toml b/pyproject.toml
 diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 --- a/src/gapiring/engine.py
 +++ b/src/gapiring/engine.py
-@@ -170,7 +170,10 @@ class PocketONNX:
+@@ -163,5 +163,6 @@ class PocketONNX:
+         self.dir = Path(bundle)
+         self.meta = json.loads((self.dir / "bundle.json").read_text())
++        ort.preload_dlls(directory="")
+         opt = ort.SessionOptions()
+         opt.intra_op_num_threads, opt.inter_op_num_threads = threads, 1
+         opt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+@@ -170,7 +171,11 @@ class PocketONNX:
              path = next((p for s in (suffix, "", "_int8") if (p := self.dir / f"{name}{s}.onnx").exists()), None)
              if path is None:
                  raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
@@ -21,6 +28,7 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 +            ort_session = ort.InferenceSession(str(path), opt, providers=["CUDAExecutionProvider"])
 +            if "CUDAExecutionProvider" not in ort_session.get_providers():
 +                raise RuntimeError("CUDA execution provider is unavailable")
++            ort_session.disable_fallback()
 +            return ort_session
  
          self.text_cond, self.main, self.flow, self.dec = (session(n) for n in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"))

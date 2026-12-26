@@ -4,8 +4,19 @@ anyio==4.16.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 uvicorn==0.58.0
-gapiring==0.2.1
-onnxruntime==1.32.0
+
+# Build from the Gapiring 0.2.1 source with patches/gapiring-0.2.1.patch.
+./dist/gapiring-0.2.1-py3-none-any.whl
+onnxruntime-gpu==1.26.0
 numpy==2.4.6
 # Gapiring 0.2.1 calls Tokenizer.encode, which was removed in tokenizers 1.0.
 tokenizers==0.23.3
+
+# CUDA 12.8 Update 1 for Tesla V100 (sm_70). cuDNN 9.11 dropped Volta support.
+nvidia-cuda-runtime-cu12==12.8.90
+nvidia-cuda-nvrtc-cu12==12.8.93
+nvidia-cublas-cu12==12.8.4.1
+nvidia-cufft-cu12==11.3.3.83
+nvidia-curand-cu12==10.3.9.90
+nvidia-nvjitlink-cu12==12.8.93
+nvidia-cudnn-cu12==9.10.2.21

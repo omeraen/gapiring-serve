@@ -1,12 +1,36 @@
 services:
   tts:
     build: .
+    restart: unless-stopped
     ports:
       - "${API_PORT}:8000"
     environment:
-      GAPIRING_BUFFER_SIZE: ${GAPIRING_BUFFER_SIZE:-4}
+      GAPIRING_BUFFER_SIZE: "${GAPIRING_BUFFER_SIZE}"
     volumes:
       - huggingface_cache:/var/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities:
+                - gpu
+              device_ids:
+                - "${TTS_GPU_ID}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from urllib.request import urlopen
+          with urlopen("http://127.0.0.1:8000/v1/voices", timeout=3) as response:
+              raise SystemExit(response.status != 200)
+      start_period: 10m
+      start_interval: 5s
+      interval: 10m
+      timeout: 5s
+      retries: 3
 
 volumes:
   huggingface_cache:
