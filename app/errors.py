@@ -9,7 +9,7 @@ from starlette.exceptions import HTTPException
 from app.core.catalog import NORMALIZE_OPTIONS
 from app.schemas import ErrorResponse
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 
 class InvalidText(ValueError):

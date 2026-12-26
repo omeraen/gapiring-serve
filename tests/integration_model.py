@@ -11,9 +11,8 @@ import pytest
 from gapiring.engine import PIECE
 
 from app.config import Settings
-from app.core.engine import SpeechEngine
+from app.core.engine import PcmStep, SpeechEngine
 from app.core.kv_cache import BatchedKVCache
-from app.core.synthesis import Step
 from app.main import app
 from app.schemas import SpeechRequest
 
@@ -175,7 +174,7 @@ def test_cuda_intermediates_and_stream_restart(monkeypatch: pytest.MonkeyPatch) 
         try:
             for i in range(10):
                 results = engine.step([0, 2] if i % 2 else [2, 0])
-                assert all(isinstance(r, Step) for r in results.values())
+                assert all(isinstance(r, PcmStep) for r in results.values())
                 if results[2].pcm:
                     blocks.append(results[2].pcm)
         finally:
@@ -219,13 +218,13 @@ def test_kv_capacity_does_not_change_audio_after_growth_and_voice_switch() -> No
     # phrase in slot 0. The resumed audio must match the original exactly.
     engine.start(1, requests[1])
     first = engine.step([1])[1]
-    assert isinstance(first, Step) and first.pcm
+    assert isinstance(first, PcmStep) and first.pcm
     resumed = [first.pcm]
     assert list(engine.stream(requests[0])) == expected[0]
-    assert engine._tts._cache._work.capacity > 256
+    assert engine._cache._work.capacity > 256
     while True:
         step = engine.step([1])[1]
-        assert isinstance(step, Step)
+        assert isinstance(step, PcmStep)
         if step.pcm:
             resumed.append(step.pcm)
         if step.done:

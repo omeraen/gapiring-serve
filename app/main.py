@@ -14,7 +14,7 @@ from starlette.types import Message as ASGIMessage
 
 from app.api import router
 from app.api.openapi import document_voices
-from app.config import Settings
+from app.config import get_settings
 from app.core.engine import SpeechEngine
 from app.core.worker import SynthesisWorker
 from app.errors import error_response, register_handlers
@@ -24,7 +24,7 @@ logger = logging.getLogger("uvicorn.error")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    settings = Settings()
+    settings = get_settings()
     app.state.worker = None
 
     async def load() -> None:

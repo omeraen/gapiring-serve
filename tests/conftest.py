@@ -7,15 +7,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import gapiring
 import httpx2 as httpx
 import numpy as np
+import onnxruntime as ort
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 from numpy.typing import NDArray
 
-from app.audio.encoder import encode_pcm
-from app.core.synthesis import Step
+from app.config import get_settings
+from app.core.kv_cache import BatchedKVCache
 from app.main import app
 
 DATA: dict[str, Any] = {
@@ -45,9 +47,20 @@ class FakeGapiring:
         self.loads = 0
         self.generate: Callable[[str], Audio] = lambda text: iter(CHUNKS)
 
-    def load(self, path: Path, options, cache) -> "FakeGapiring":
-        assert path.name == "large"
-        assert options.get_session_config_entry("session.use_env_allocators") == "1"
+    def load(
+        self,
+        model: str,
+        *,
+        path: Path,
+        precision: str,
+        normalize: str | None,
+        session_options: ort.SessionOptions,
+        kv_cache: BatchedKVCache,
+    ) -> "FakeGapiring":
+        assert model == path.name == "large"
+        assert precision == "full" and normalize is None
+        assert session_options.get_session_config_entry("session.use_env_allocators") == "1"
+        assert isinstance(kv_cache, BatchedKVCache)
         self.loads += 1
         return self
 
@@ -56,13 +69,13 @@ class FakeGapiring:
         self.calls.append((text, kwargs))
         self.streams[slot] = self.generate(text)
 
-    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
+    def step(self, slots: list[int]) -> dict[int, gapiring.Step | Exception]:
         self.batches.append(tuple(slots))
         results = {}
         for slot in slots:
             try:
                 chunk = next(self.streams[slot], None)
-                results[slot] = Step(done=True) if chunk is None else Step(encode_pcm(chunk))
+                results[slot] = gapiring.Step(audio=chunk, done=chunk is None)
             except (ValueError, RuntimeError) as exc:
                 results[slot] = exc
         return results
@@ -93,6 +106,13 @@ def model_dir(tmp_path: Path) -> Path:
     return folder
 
 
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> Iterator[None]:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GPU_MEM", "1.0")
@@ -108,8 +128,8 @@ def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path, settings_env: None) 
         return model_dir.parent
 
     fake = FakeGapiring()
-    monkeypatch.setattr("gapiring.fetch", fetch)
-    monkeypatch.setattr("app.core.engine.BatchedGapiring", fake.load)
+    monkeypatch.setattr(gapiring, "fetch", fetch)
+    monkeypatch.setattr(gapiring, "Gapiring", fake.load)
     monkeypatch.setattr("app.core.gpu._total_cuda_memory", lambda: 16 * 1024**3)
     monkeypatch.setattr("app.core.gpu._register_arena", lambda limit_bytes: None)
     return fake
