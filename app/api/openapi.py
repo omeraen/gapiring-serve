@@ -11,6 +11,16 @@ REQUEST_ID = {
 }
 JSON_OK: Responses = {200: {"headers": REQUEST_ID}}
 _ERROR = {"model": ErrorResponse, "headers": REQUEST_ID}
+UNAUTHORIZED: Responses = {
+    401: {
+        **_ERROR,
+        "description": "Missing or invalid API key.",
+        "headers": {
+            **REQUEST_ID,
+            "WWW-Authenticate": {"required": True, "schema": {"type": "string", "const": "APIKey"}},
+        },
+    }
+}
 UNAVAILABLE: Responses = {
     503: {**_ERROR, "description": "The model is loading or failed to initialize."}
 }

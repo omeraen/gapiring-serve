@@ -2,17 +2,19 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from email.message import Message
+from secrets import compare_digest
 from time import perf_counter
 from uuid import uuid4
 
 import anyio
 from fastapi import FastAPI, Request
+from starlette._utils import get_route_path
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.types import Message as ASGIMessage
 
-from app.api import router
+from app.api import api_key_header, router
 from app.api.openapi import document_voices
 from app.config import get_settings
 from app.core.engine import SpeechEngine
@@ -57,6 +59,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             tasks.cancel()
 
 
+def has_valid_api_key(request: Request) -> bool:
+    keys = request.headers.getlist(api_key_header.model.name)
+    return (
+        len(keys) == 1
+        and keys[0].isascii()
+        and compare_digest(keys[0], get_settings().api_key.get_secret_value())
+    )
+
+
 def is_json(request: Request) -> bool:
     header = Message()
     header["content-type"] = request.headers.get("content-type", "")
@@ -67,7 +78,7 @@ def is_json(request: Request) -> bool:
 
 
 class RequestMiddleware:
-    """Check readiness and media type before FastAPI attempts to parse the body."""
+    """Check credentials, readiness and media type before FastAPI parses the body."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -79,7 +90,18 @@ class RequestMiddleware:
 
         request = Request(scope)
         request.state.request_id = f"req_{uuid4().hex}"
-        path = scope["path"].removeprefix(scope.get("root_path", ""))
+        path = get_route_path(scope)
+        if (path == "/health" or path.startswith("/v1/")) and not has_valid_api_key(request):
+            response = error_response(
+                request,
+                401,
+                "invalid_api_key",
+                "Missing or invalid API key.",
+                headers={"WWW-Authenticate": "APIKey"},
+            )
+            await response(scope, receive, send)
+            return
+
         if path.startswith("/v1/"):
             if getattr(request.app.state, "worker", None) is None:
                 response = error_response(

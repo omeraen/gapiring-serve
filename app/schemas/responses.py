@@ -25,6 +25,7 @@ class Capabilities(BaseModel):
 
 class ErrorDetail(BaseModel):
     code: Literal[
+        "invalid_api_key",
         "invalid_json",
         "unsupported_media_type",
         "invalid_request",

@@ -24,8 +24,13 @@ services:
         - python
         - -c
         - |
-          from urllib.request import urlopen
-          with urlopen("http://127.0.0.1:8000/v1/voices", timeout=3) as response:
+          import os
+          from urllib.request import Request, urlopen
+          request = Request(
+              "http://127.0.0.1:8000/v1/voices",
+              headers={"X-API-Key": os.environ["API_KEY"]},
+          )
+          with urlopen(request, timeout=3) as response:
               raise SystemExit(response.status != 200)
       start_period: 10m
       start_interval: 5s
