@@ -33,3 +33,4 @@ htmlcov/
 
 models/
 tmp/
+benchmarks/

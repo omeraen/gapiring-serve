@@ -1,0 +1,27 @@
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -11,7 +11,7 @@ requires-python = ">=3.10"
+ license = {file = "LICENSE"}
+ classifiers = ["License :: OSI Approved :: MIT License", "Programming Language :: Python :: 3", "Topic :: Multimedia :: Sound/Audio :: Speech"]
+ keywords = ["tts", "text-to-speech", "uzbek", "onnx", "edge"]
+-dependencies = ["numpy", "onnxruntime>=1.23", "tokenizers", "huggingface_hub"]
++dependencies = ["numpy", "onnxruntime-gpu>=1.23", "tokenizers", "huggingface_hub"]
+ 
+ [project.scripts]
+ gapiring = "gapiring.cli:main"
+diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
+--- a/src/gapiring/engine.py
++++ b/src/gapiring/engine.py
+@@ -170,7 +170,10 @@ class PocketONNX:
+             path = next((p for s in (suffix, "", "_int8") if (p := self.dir / f"{name}{s}.onnx").exists()), None)
+             if path is None:
+                 raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
+-            return ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
++            ort_session = ort.InferenceSession(str(path), opt, providers=["CUDAExecutionProvider"])
++            if "CUDAExecutionProvider" not in ort_session.get_providers():
++                raise RuntimeError("CUDA execution provider is unavailable")
++            return ort_session
+ 
+         self.text_cond, self.main, self.flow, self.dec = (session(n) for n in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"))
+         self.tok = Tokenizer.from_file(str(self.dir / "tokenizer.json"))
