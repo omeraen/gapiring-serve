@@ -6,13 +6,13 @@ from textwrap import wrap
 
 import gapiring
 import numpy as np
-from gapiring import SAMPLE_RATE, Gapiring, text_front
+from gapiring import SAMPLE_RATE, text_front
 from gapiring.engine import PIECE, pocket_text, split_text
 
-from app.audio.encoder import encode_pcm
 from app.core.catalog import MODEL_NAME
 from app.core.gpu import cuda_session_options
-from app.core.kv_cache import StaticKVCache
+from app.core.kv_cache import BatchedKVCache
+from app.core.synthesis import BatchedGapiring, Step
 from app.errors import InvalidText
 from app.schemas import SpeechRequest
 
@@ -64,7 +64,7 @@ def _split_long_phrases(text: str, limit: int, hard: int) -> str:
         if any(len(line) > hard for line in lines):
             raise InvalidText(f"A single word cannot exceed {hard} characters for this role.")
         pieces[index] = "\n".join(lines)
-    # Let Gapiring's own stream insert the pauses between pieces.
+    # Keep piece boundaries for the per-request decoder and its pauses.
     return "\n".join(pieces)
 
 
@@ -83,36 +83,54 @@ def prepare_text(payload: SpeechRequest) -> str:
 
 
 class SpeechEngine:
-    def __init__(self, gpu_mem: float, kv_cache_size: int) -> None:
+    def __init__(self, gpu_mem: float, kv_cache_size: int, max_batch_size: int) -> None:
+        self.max_batch_size = max_batch_size
         options = cuda_session_options(gpu_mem)
         # Resolve the snapshot once so validation and inference use the same files.
         model_dir = gapiring.fetch("large", precision="full") / "large"
         declared_voices = _check_bundle(model_dir)
-        self._tts = Gapiring(
-            "large",
-            path=model_dir,
-            precision="full",
-            normalize=None,
-            session_options=options,
-            kv_cache=StaticKVCache(kv_cache_size) if kv_cache_size else None,
+        self._tts = BatchedGapiring(
+            model_dir, options, BatchedKVCache(kv_cache_size, max_batch_size)
         )
-        self.voices = tuple(self._tts.voices)
+        self.voices = self._tts.voices
         if set(self.voices) != declared_voices:
             raise ValueError("Loaded voices do not match the model bundle.")
         for voice in self.voices:
-            chunks = self._tts.stream("Salom!", voice=voice)
-            if not sum(len(encode_pcm(chunk)) for chunk in chunks):
+            self._tts.start(0, "Salom!", voice=voice)
+            if not sum(map(len, self._drain())):
                 raise ValueError(f"No audio during warm-up for {voice}.")
 
-    def stream(self, payload: SpeechRequest) -> Iterator[bytes]:
-        text = prepare_text(payload)
-        chunks = self._tts.stream(
-            text,
+    def start(self, slot: int, payload: SpeechRequest) -> None:
+        self._tts.start(
+            slot,
+            prepare_text(payload),
             voice=payload.voice,
             role=payload.role,
             manner=payload.manner,
             serious=payload.serious,
             hesitant=payload.hesitant,
         )
-        for chunk in chunks:
-            yield encode_pcm(chunk)
+
+    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
+        return self._tts.step(slots)
+
+    def release(self, slot: int) -> None:
+        self._tts.release(slot)
+
+    def _drain(self) -> Iterator[bytes]:
+        try:
+            while True:
+                result = self.step([0])[0]
+                if isinstance(result, Exception):
+                    raise result
+                if result.pcm:
+                    yield result.pcm
+                if result.done:
+                    return
+        finally:
+            self.release(0)
+
+    def stream(self, payload: SpeechRequest) -> Iterator[bytes]:
+        """Drive the same step API directly for a single offline request."""
+        self.start(0, payload)
+        yield from self._drain()

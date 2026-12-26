@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         started = perf_counter()
         try:
             engine = await anyio.to_thread.run_sync(
-                SpeechEngine, settings.gpu_mem, settings.kv_cache_size
+                SpeechEngine, settings.gpu_mem, settings.kv_cache_size, settings.batch_size
             )
             if tasks.cancel_scope.cancel_called:
                 return
@@ -41,7 +41,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.exception("Failed to initialize the speech model")
             return
         app.state.worker = worker
-        logger.info("Speech model loaded and warmed up in %.3f s", perf_counter() - started)
+        logger.info(
+            "Speech model ready in %.3f s, continuous batching up to %d requests",
+            perf_counter() - started,
+            settings.batch_size,
+        )
 
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(load)

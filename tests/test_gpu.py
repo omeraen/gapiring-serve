@@ -53,7 +53,7 @@ def test_gpu_mem_requires_a_fraction(monkeypatch: pytest.MonkeyPatch, value: str
         monkeypatch.delenv("GPU_MEM", raising=False)
     else:
         monkeypatch.setenv("GPU_MEM", value)
-    with pytest.raises(ValidationError, match="GPU_MEM"):
+    with pytest.raises(ValidationError, match="gpu_mem"):
         Settings(_env_file=None)
 
 

@@ -14,6 +14,8 @@ import uvicorn
 from fastapi.testclient import TestClient
 from numpy.typing import NDArray
 
+from app.audio.encoder import encode_pcm
+from app.core.synthesis import Step
 from app.main import app
 
 DATA: dict[str, Any] = {
@@ -38,20 +40,36 @@ class FakeGapiring:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.batches: list[tuple[int, ...]] = []
+        self.streams: dict[int, Audio] = {}
         self.loads = 0
         self.generate: Callable[[str], Audio] = lambda text: iter(CHUNKS)
 
-    def load(self, model: str, **kwargs: Any) -> "FakeGapiring":
-        assert model == "large"
-        assert kwargs["precision"] == "full" and kwargs["normalize"] is None
-        options = kwargs["session_options"]
+    def load(self, path: Path, options, cache) -> "FakeGapiring":
+        assert path.name == "large"
         assert options.get_session_config_entry("session.use_env_allocators") == "1"
         self.loads += 1
         return self
 
-    def stream(self, text: str, **kwargs: Any) -> Audio:
+    def start(self, slot: int, text: str, **kwargs: Any) -> None:
+        assert slot not in self.streams
         self.calls.append((text, kwargs))
-        return self.generate(text)
+        self.streams[slot] = self.generate(text)
+
+    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
+        self.batches.append(tuple(slots))
+        results = {}
+        for slot in slots:
+            try:
+                chunk = next(self.streams[slot], None)
+                results[slot] = Step(done=True) if chunk is None else Step(encode_pcm(chunk))
+            except (ValueError, RuntimeError) as exc:
+                results[slot] = exc
+        return results
+
+    def release(self, slot: int) -> None:
+        if close := getattr(self.streams.pop(slot, None), "close", None):
+            close()
 
 
 @pytest.fixture
@@ -78,8 +96,9 @@ def model_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GPU_MEM", "1.0")
-    monkeypatch.setenv("GAPIRING_KV_CACHE_SIZE", "1024")
-    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
+    monkeypatch.setenv("KV_CACHE_SIZE", "1024")
+    monkeypatch.setenv("BUFFER_SIZE", "1")
+    monkeypatch.setenv("BATCH_SIZE", "4")
 
 
 @pytest.fixture
@@ -90,7 +109,7 @@ def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path, settings_env: None) 
 
     fake = FakeGapiring()
     monkeypatch.setattr("gapiring.fetch", fetch)
-    monkeypatch.setattr("app.core.engine.Gapiring", fake.load)
+    monkeypatch.setattr("app.core.engine.BatchedGapiring", fake.load)
     monkeypatch.setattr("app.core.gpu._total_cuda_memory", lambda: 16 * 1024**3)
     monkeypatch.setattr("app.core.gpu._register_arena", lambda limit_bytes: None)
     return fake

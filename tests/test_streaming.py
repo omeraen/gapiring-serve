@@ -1,4 +1,3 @@
-import asyncio
 import http.client
 import io
 import json
@@ -18,7 +17,7 @@ from app.audio.encoder import encode_pcm
 from app.config import Settings
 from app.core.engine import SpeechEngine
 from app.core.worker import SynthesisWorker
-from app.errors import SynthesisFailed
+from app.errors import InvalidText, SynthesisFailed
 from app.main import app
 from app.schemas import SpeechRequest
 
@@ -45,13 +44,13 @@ def http_client(model: FakeGapiring) -> Iterator[httpx.Client]:
 
 @pytest.mark.usefixtures("settings_env")
 def test_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GAPIRING_BUFFER_SIZE", raising=False)
+    monkeypatch.delenv("BUFFER_SIZE", raising=False)
     with pytest.raises(ValidationError, match="buffer_size"):
         Settings(_env_file=None)
-    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "0")
+    monkeypatch.setenv("BUFFER_SIZE", "0")
     with pytest.raises(ValidationError, match="buffer_size"):
         Settings(_env_file=None)
-    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
+    monkeypatch.setenv("BUFFER_SIZE", "1")
     assert Settings(_env_file=None).buffer_size == 1
 
 
@@ -126,7 +125,9 @@ def test_http_first_chunk_and_late_error(
 
 
 @contextmanager
-def pending_post(client: httpx.Client, path: str, text: str) -> Iterator[http.client.HTTPConnection]:
+def pending_post(
+    client: httpx.Client, path: str, text: str
+) -> Iterator[http.client.HTTPConnection]:
     # Wait for the server to enter and leave the real stream context around this request.
     entered, exited = threading.Event(), threading.Event()
     worker = app.state.worker
@@ -146,7 +147,10 @@ def pending_post(client: httpx.Client, path: str, text: str) -> Iterator[http.cl
         conn = http.client.HTTPConnection("127.0.0.1", client.base_url.port, timeout=5)
         with closing(conn):
             conn.request(
-                "POST", path, json.dumps(DATA | {"text": text}), {"Content-Type": "application/json"}
+                "POST",
+                path,
+                json.dumps(DATA | {"text": text}),
+                {"Content-Type": "application/json"},
             )
             assert entered.wait(3)
             yield conn
@@ -189,7 +193,6 @@ def test_queue_cancellation(http_client: httpx.Client, model: FakeGapiring) -> N
 @pytest.mark.parametrize("stage", ["before-first", "stream", "wav"])
 def test_active_disconnect(http_client: httpx.Client, model: FakeGapiring, stage: str) -> None:
     blocked, release, closed = threading.Event(), threading.Event(), threading.Event()
-    cancelled = threading.Event()
     consumed = []
 
     def controlled(text: str) -> Audio:
@@ -199,10 +202,7 @@ def test_active_disconnect(http_client: httpx.Client, model: FakeGapiring, stage
             blocked.set()
             assert release.wait(5)
             # A blocking model step can still return a block after cancellation.
-            try:
-                anyio.from_thread.check_cancelled()
-            except asyncio.CancelledError:
-                cancelled.set()
+            # Cancelling this client must not cancel the shared GPU task.
             yield CHUNKS[1]
             consumed.append("unwanted block")
         finally:
@@ -219,7 +219,6 @@ def test_active_disconnect(http_client: httpx.Client, model: FakeGapiring, stage
     finally:
         release.set()
     assert closed.wait(3)
-    assert cancelled.is_set()
     assert not consumed
     model.generate = lambda text: iter(CHUNKS)
     assert http_client.post(POSTS[0], json=DATA, timeout=2).status_code == 200
@@ -227,35 +226,122 @@ def test_active_disconnect(http_client: httpx.Client, model: FakeGapiring, stage
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("shutdown", [False, True])
-async def test_backpressure_and_stop(shutdown: bool) -> None:
+async def test_backpressure_and_stop(shutdown: bool, model: FakeGapiring) -> None:
     produced: list[int] = []
     closed = threading.Event()
+    engine = SpeechEngine(1.0, 256, max_batch_size=2)
 
-    class SlowReaderEngine(SpeechEngine):
-        def __init__(self) -> None:
-            pass
+    def generate(text: str) -> Audio:
+        if text != "Slow.":
+            yield from CHUNKS
+            return
+        try:
+            for i in range(100):
+                produced.append(i)
+                yield CHUNKS[0]
+        finally:
+            closed.set()
 
-        def stream(self, payload: SpeechRequest) -> Iterator[bytes]:
-            try:
-                for i in range(100):
-                    produced.append(i)
-                    yield b"pcm"
-            finally:
-                closed.set()
-
-    payload = SpeechRequest.model_validate(DATA)
+    model.generate = generate
+    model.calls.clear()
+    slow, normal = [SpeechRequest(**(DATA | {"text": text})) for text in ("Slow.", "Normal.")]
     with anyio.fail_after(5):
         async with anyio.create_task_group() as tasks:
-            worker = SynthesisWorker(SlowReaderEngine(), buffer_size=1, tasks=tasks)
-            async with worker.stream(payload), worker.stream(payload) as waiting:
-                await anyio.to_thread.run_sync(wait_until, lambda: len(produced) >= 2)
-                # One block in the buffer and one blocked send, with no consumer.
-                await anyio.wait_all_tasks_blocked()
-                assert produced == [0, 1]
-                if shutdown:
-                    tasks.cancel()
-                    # Let the reader observe the interrupted synthesis despite group cancellation.
-                    with anyio.fail_after(2, shield=True), pytest.raises(SynthesisFailed):
-                        await anext(waiting)
+            worker = SynthesisWorker(engine, buffer_size=1, tasks=tasks)
+            async with worker.stream(slow) as paused:
+                await anyio.to_thread.run_sync(wait_until, lambda: bool(produced))
+                # A full slot is excluded from each step. Other clients can finish.
+                async with worker.stream(normal) as blocks:
+                    assert [x async for x in blocks] == list(map(encode_pcm, CHUNKS))
+                assert produced == [0]
+                assert await anext(paused) == encode_pcm(CHUNKS[0])
+                await anyio.to_thread.run_sync(wait_until, lambda: len(produced) == 2)
+                async with worker.stream(normal), worker.stream(normal) as waiting:
+                    await anyio.to_thread.run_sync(wait_until, lambda: len(model.calls) == 3)
+                    assert produced == [0, 1]
+                    if shutdown:
+                        tasks.cancel()
+                        with anyio.fail_after(2, shield=True), pytest.raises(SynthesisFailed):
+                            await anext(waiting)
     assert closed.is_set()
     assert produced == [0, 1]
+    assert not model.streams
+
+
+@pytest.mark.anyio
+async def test_batch_refills_while_long_stream_is_active(model: FakeGapiring) -> None:
+    engine = SpeechEngine(1.0, 256, max_batch_size=2)
+    model.calls.clear()
+    model.batches.clear()
+    counts = {"Long.": 10, "Short.": 1, "Next.": 3}
+
+    def generate(text: str) -> Audio:
+        for _ in range(counts[text]):
+            yield CHUNKS[0 if text == "Long." else 1]
+
+    model.generate = generate
+    long, short, queued = [SpeechRequest(**(DATA | {"text": text})) for text in counts]
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            worker = SynthesisWorker(engine, buffer_size=16, tasks=tasks)
+            async with (
+                worker.stream(long) as a,
+                worker.stream(short) as b,
+                worker.stream(queued) as c,
+            ):
+                assert [x async for x in b] == [encode_pcm(CHUNKS[1])]
+                assert [x async for x in c] == [encode_pcm(CHUNKS[1])] * 3
+                assert [x async for x in a] == [encode_pcm(CHUNKS[0])] * 10
+    assert [text for text, _ in model.calls] == list(counts)
+    assert model.batches == [(0, 1)] * 6 + [(0,)] * 5
+    assert not model.streams
+
+
+@pytest.mark.anyio
+async def test_failed_and_cancelled_slots_do_not_interrupt_peers(model: FakeGapiring) -> None:
+    engine = SpeechEngine(1.0, 256, max_batch_size=3)
+    model.calls.clear()
+    model.batches.clear()
+
+    def generate(text: str) -> Audio:
+        yield CHUNKS[0]
+        if text == "Bad.":
+            raise RuntimeError("broken decoder")
+        yield CHUNKS[1]
+
+    model.generate = generate
+    good, bad, invalid, cancelled = [
+        SpeechRequest(**(DATA | {"text": text})) for text in ("Good.", "Bad.", "!!!", "Cancelled.")
+    ]
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            worker = SynthesisWorker(engine, buffer_size=1, tasks=tasks)
+            async with (
+                worker.stream(good) as a,
+                worker.stream(bad) as b,
+                worker.stream(invalid) as c,
+            ):
+                async with worker.stream(cancelled):
+                    pass
+                with pytest.raises(InvalidText):
+                    await anext(c)
+                assert await anext(b) == encode_pcm(CHUNKS[0])
+                with pytest.raises(SynthesisFailed):
+                    await anext(b)
+                assert [x async for x in a] == list(map(encode_pcm, CHUNKS))
+    assert model.batches[0] == (0, 1)
+    assert [text for text, _ in model.calls] == ["Good.", "Bad."]
+    assert not model.streams
+
+
+@pytest.mark.usefixtures("settings_env")
+def test_batch_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BATCH_SIZE")
+    with pytest.raises(ValidationError, match="batch_size"):
+        Settings(_env_file=None)
+    for value in ("0", "-1", "nan", "1.5"):
+        monkeypatch.setenv("BATCH_SIZE", value)
+        with pytest.raises(ValidationError, match="batch_size"):
+            Settings(_env_file=None)
+    monkeypatch.setenv("BATCH_SIZE", "1")
+    assert Settings(_env_file=None).batch_size == 1
