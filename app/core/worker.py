@@ -8,8 +8,7 @@ import anyio
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectSendStream
 
-from app.core.engine import SpeechEngine
-from app.core.synthesis import Step
+from app.core.engine import PcmStep, SpeechEngine
 from app.errors import InvalidText, SynthesisFailed
 from app.schemas import SpeechRequest
 
@@ -82,9 +81,9 @@ class SynthesisWorker:
         job.error = error
         job.sender.close()
 
-    def _step(self, batch: dict[int, _Job]) -> dict[int, Step | Exception]:
+    def _step(self, batch: dict[int, _Job]) -> dict[int, PcmStep | Exception]:
         # Normalization, inference and PCM conversion stay off the HTTP event loop.
-        results: dict[int, Step | Exception] = {}
+        results: dict[int, PcmStep | Exception] = {}
         ready = []
         for slot, job in batch.items():
             if not job.started:
@@ -98,8 +97,7 @@ class SynthesisWorker:
         if ready:
             try:
                 results.update(self._engine.step(ready))
-            except Exception as exc:  # noqa: BLE001 - keep the scheduler alive
-                # Only the participants in a failed backbone call lose their state.
+            except Exception as exc:  # noqa: BLE001 - keep scheduling if the engine itself fails
                 results.update(dict.fromkeys(ready, exc))
         return results
 

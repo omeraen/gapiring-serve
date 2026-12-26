@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from textwrap import wrap
 
@@ -9,10 +10,10 @@ import numpy as np
 from gapiring import SAMPLE_RATE, text_front
 from gapiring.engine import PIECE, pocket_text, split_text
 
+from app.audio.encoder import encode_pcm
 from app.core.catalog import MODEL_NAME
 from app.core.gpu import cuda_session_options
 from app.core.kv_cache import BatchedKVCache
-from app.core.synthesis import BatchedGapiring, Step
 from app.errors import InvalidText
 from app.schemas import SpeechRequest
 
@@ -82,6 +83,12 @@ def prepare_text(payload: SpeechRequest) -> str:
     return _split_long_phrases(text, limit, hard)
 
 
+@dataclass(frozen=True, slots=True)
+class PcmStep:
+    pcm: bytes = b""
+    done: bool = False
+
+
 class SpeechEngine:
     def __init__(self, gpu_mem: float, kv_cache_size: int, max_batch_size: int) -> None:
         self.max_batch_size = max_batch_size
@@ -89,8 +96,14 @@ class SpeechEngine:
         # Resolve the snapshot once so validation and inference use the same files.
         model_dir = gapiring.fetch("large", precision="full") / "large"
         declared_voices = _check_bundle(model_dir)
-        self._tts = BatchedGapiring(
-            model_dir, options, BatchedKVCache(kv_cache_size, max_batch_size)
+        self._cache = BatchedKVCache(kv_cache_size, max_batch_size)
+        self._tts = gapiring.Gapiring(
+            "large",
+            path=model_dir,
+            precision="full",
+            normalize=None,
+            session_options=options,
+            kv_cache=self._cache,
         )
         self.voices = self._tts.voices
         if set(self.voices) != declared_voices:
@@ -111,8 +124,18 @@ class SpeechEngine:
             hesitant=payload.hesitant,
         )
 
-    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
-        return self._tts.step(slots)
+    def step(self, slots: list[int]) -> dict[int, PcmStep | Exception]:
+        results: dict[int, PcmStep | Exception] = {}
+        for slot, result in self._tts.step(slots).items():
+            if isinstance(result, Exception):
+                results[slot] = result
+                continue
+            try:
+                pcm = b"" if result.audio is None else encode_pcm(result.audio)
+                results[slot] = PcmStep(pcm, done=result.done)
+            except Exception as exc:  # noqa: BLE001 - isolate encoding failures to one slot
+                results[slot] = exc
+        return results
 
     def release(self, slot: int) -> None:
         self._tts.release(slot)

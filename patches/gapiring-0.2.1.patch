@@ -9,20 +9,67 @@ diff --git a/pyproject.toml b/pyproject.toml
 diff --git a/src/gapiring/__init__.py b/src/gapiring/__init__.py
 --- a/src/gapiring/__init__.py
 +++ b/src/gapiring/__init__.py
+@@ -19,3 +19,3 @@ import numpy as np
+
+-from .engine import PACE_MANNERS, PACES, ROLE_MANNERS, PocketONNX, tags_for
++from .engine import PACE_MANNERS, PACES, ROLE_MANNERS, PocketONNX, Step, tags_for
+ from .text_front import prepare_readings
+@@ -23,3 +23,3 @@ from .text_front import prepare_readings
+ __version__ = "0.2.1"
+-__all__ = ["Gapiring", "MODELS", "VOICES", "ROLES", "PACES", "PACE_MANNERS", "manners", "SAMPLE_RATE"]
++__all__ = ["Gapiring", "Step", "MODELS", "VOICES", "ROLES", "PACES", "PACE_MANNERS", "manners", "SAMPLE_RATE"]
+
 @@ -107,3 +107,3 @@ class Gapiring:
                   normalize: str | None = "literary", path: str | Path | None = None, revision: str | None = None, token: str | None = None,
 -                 repo_id: str | None = None):
 +                 repo_id: str | None = None, session_options, kv_cache):
          if path and repo_id:
-@@ -137,3 +137,3 @@ class Gapiring:
+@@ -137,3 +137,28 @@ class Gapiring:
              raise FileNotFoundError(f"no voices (voices/*.npy) in {folder}")
 -        self._tts = PocketONNX(folder, threads=threads, suffix=suffix, normalize=normalize)
 +        self._tts = PocketONNX(folder, session_options, kv_cache, threads=threads, suffix=suffix, normalize=normalize)
++
++    def _voice(self, voice: str | None) -> str:
++        voice = self.voices[0] if voice is None else voice
++        if voice not in self.voices:
++            raise ValueError(f"voice {voice!r}: choose from {self.voices}")
++        return voice
++
++    def start(self, slot: int, text: str, voice: str | None = None, role: str = "assistant",
++              manner: str | None = None, seed: int = 0, *, pace: str | None = None,
++              serious: bool = False, hesitant: bool = False) -> None:
++        """Reserve a slot for synthesis."""
++        self._tts.start(slot, text, self._voice(voice), role, manner, seed=seed,
++                        pace=pace, serious=serious, hesitant=hesitant)
++
++    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
++        """Advance the selected slots once. Omitted slots keep their state.
++
++        Consume any audio before checking done. Release each slot on completion,
++        error or cancellation. Serialize calls to start, step and release.
++        """
++        return self._tts.step(slots)
++
++    def release(self, slot: int) -> None:
++        """Discard the stream state and allow the slot to be reused."""
++        self._tts.release(slot)
 
+@@ -157,5 +182,3 @@ class Gapiring:
+             return self._nano.stream(self.said(text), NANO_SPEED[pace])
+-        voice = self.voices[0] if voice is None else voice
+-        if voice not in self.voices:
+-            raise ValueError(f"voice {voice!r}: choose from {self.voices}")
++        voice = self._voice(voice)
+         tags_for(role, manner, pace, serious, hesitant)   # a wrong name fails here, not at the first chunk
 diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 --- a/src/gapiring/engine.py
 +++ b/src/gapiring/engine.py
-@@ -144,5 +144,53 @@ def split_text(text: str, limit: int = 150, hard: int = 240) -> list[str]:
+@@ -22,2 +22,4 @@ import re
+ import time
++from collections import deque
++from dataclasses import dataclass
+ from pathlib import Path
+@@ -144,5 +146,87 @@ def split_text(text: str, limit: int = 150, hard: int = 240) -> list[str]:
 
 +def _streaming_flow(path: Path, dim: int) -> bytes:
 +    """Select seeded noise and assemble the next decoder chunk inside the FP32 flow graph."""
@@ -72,21 +119,55 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 +    return io.get_outputs()
 +
 +
++@dataclass(frozen=True, slots=True)
++class Step:
++    """One slot's result. Audio is mono float32 at 24 kHz, or None between decoder calls."""
++
++    audio: np.ndarray | None = None
++    done: bool = False
++
++
++@dataclass(slots=True)
++class _Piece:
++    offset: int
++    sequence: ort.OrtValue
++    noise: ort.OrtValue
++    noise_step: ort.OrtValue
++    pending: ort.OrtValue
++    decoder: list[ort.OrtValue]
++    limit: int
++    after_eos: int
++    frame: int = 0
++
++
++@dataclass(slots=True)
++class _Stream:
++    pieces: deque[str]
++    voice: str
++    tags: str
++    seed: int
++    temperature: float | None
++    chunk_frames: int
++    pause_samples: int = 0
++    piece: _Piece | None = None
++    pause: bool = False
++
++
  class PocketONNX:
 -    def __init__(self, bundle: str | Path, threads: int = 2, suffix: str = "", lexicon: str | Path | None = None,
 -                 normalize: str | None = None):
 +    def __init__(self, bundle: str | Path, session_options: ort.SessionOptions, kv_cache, threads: int = 2,
 +                 suffix: str = "", lexicon: str | Path | None = None, normalize: str | None = None):
          from tokenizers import Tokenizer
-@@ -164,3 +212,3 @@ class PocketONNX:
+@@ -164,3 +248,3 @@ class PocketONNX:
          self.meta = json.loads((self.dir / "bundle.json").read_text())
 -        opt = ort.SessionOptions()
 +        opt = session_options
          opt.intra_op_num_threads, opt.inter_op_num_threads = threads, 1
-@@ -172,28 +220,54 @@ class PocketONNX:
+@@ -172,3 +256,11 @@ class PocketONNX:
                  raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
 -            return ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
-+            if name == "flow_lm_main" and kv_cache is not None:
++            if name == "flow_lm_main":
 +                ort_session = kv_cache.backbone(path, self.meta["flow_lm_state_manifest"], opt)
 +            else:
 +                source = _streaming_flow(path, self.meta["latent_dim"]) if name == "flow_lm_flow" else str(path)
@@ -96,27 +177,26 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 +            ort_session.disable_fallback()
 +            return ort_session
 
-         self.text_cond, self.main, self.flow, self.dec = (session(n) for n in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"))
-         self.tok = Tokenizer.from_file(str(self.dir / "tokenizer.json"))
+@@ -177,6 +269,16 @@ class PocketONNX:
          self.ldim, self.dim = self.meta["latent_dim"], self.meta["conditioning_dim"]
 -        self.voices: dict[str, list[np.ndarray]] = {}
 +        self._kv_cache = kv_cache
++        self._streams: dict[int, _Stream] = {}
 +        self.voices = {}
-+        # Shared read-only inputs. The static KV workspace is reused across pieces.
++        # The sessions and initial states are shared. Each stream owns its decoder outputs.
 +        self._empty_seq = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.ldim], np.float32, "cuda")
-+        self._empty_text = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.dim], np.float32, "cuda")
++        self._empty_text_by_size: dict[int, ort.OrtValue] = {}
 +        self._bos = ort.OrtValue.ortvalue_from_numpy(np.full((1, 1, self.ldim), np.nan, np.float32), "cuda")
 +        self._s0 = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, 1), np.float32), "cuda")
 +        self._s1 = ort.OrtValue.ortvalue_from_numpy(np.ones((1, 1), np.float32), "cuda")
 +        self._first_step = ort.OrtValue.ortvalue_from_numpy(np.zeros(1, np.int64), "cuda")
-+        self._initial_main = self._init(self.meta["flow_lm_state_manifest"]) if kv_cache is None else None
 +        self._initial_dec = self._init(self.meta["mimi_state_manifest"])
 
      @staticmethod
 -    def _init(manifest: list[dict]) -> list[np.ndarray]:
 +    def _init(manifest: list[dict]) -> list[ort.OrtValue]:
          out = []
-         for m in manifest:
+@@ -184,12 +286,11 @@ class PocketONNX:
              dtype = {"float32": np.float32, "int64": np.int64, "bool": np.bool_}[m["dtype"]]
 -            out.append(np.ones(m["shape"], dtype) if m["fill"] == "ones" else np.zeros(m["shape"], dtype))
 +            if 0 in m["shape"]:
@@ -132,86 +212,220 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 -        feed.update({m["input_name"]: s for m, s in zip(self.meta["flow_lm_state_manifest"], states)})
 -        cond, eos, *new = self.main.run(None, feed)
 -        return cond, float(eos.reshape(-1)[0]), new
-+    def _main(self, sequence: ort.OrtValue, text_emb: ort.OrtValue, states):
-+        if self._kv_cache is not None:
-+            return self._kv_cache.run(self.main, sequence, text_emb, states)
-+        cond, eos, *new = _run_bound(
-+            self.main, {"sequence": sequence, "text_embeddings": text_emb},
-+            {"conditioning": "cuda", "eos_logit": "cpu"}, self.meta["flow_lm_state_manifest"], states,
-+        )
-+        return cond, eos.numpy().item(), new
-
+-
 -    def voice_state(self, voice: str) -> list[np.ndarray]:
 +    def voice_state(self, voice: str):
          """The voice's conditioning (precomputed from its fixed clip, voices/<voice>.npy) run through the backbone once."""
-         if voice not in self.voices:
+@@ -197,4 +298,5 @@ class PocketONNX:
              emb = np.load(self.dir / "voices" / f"{voice}.npy").astype(np.float32)
 -            _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self._init(self.meta["flow_lm_state_manifest"]))
-+            _, _, st = self._main(self._empty_seq, ort.OrtValue.ortvalue_from_numpy(emb, "cuda"), self._initial_main)
-             self.voices[voice] = st
-@@ -234,38 +308,46 @@ class PocketONNX:
-         ids = self.tokens(text, tags, prepared)
--        emb = self.text_cond.run(None, {"token_ids": np.array([ids], np.int64)})[0]
--        _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self.voice_state(voice))
+-            self.voices[voice] = st
++            embeddings = ort.OrtValue.ortvalue_from_numpy(emb, "cuda")
++            _, _, prefix = self._kv_cache.run(self.main, self._empty_seq, embeddings, None)
++            self.voices[voice] = prefix
+         return self.voices[voice]
+@@ -216,12 +318,144 @@ class PocketONNX:
+
++    def _open(self, slot: int, stream: _Stream) -> None:
++        if slot in self._streams:
++            raise RuntimeError(f"Synthesis slot {slot} is still in use")
++        self._streams[slot] = stream
++
++    def start(self, slot: int, text: str, voice: str, role: str = "assistant", manner: str | None = None, *,
++              pace: str | None = None, serious: bool = False, hesitant: bool = False, seed: int = 0,
++              pause: float = 0.25, temperature: float | None = None, chunk_frames: int = 3) -> None:
++        tags = tags_for(role, manner, pace, serious, hesitant)
++        pieces = split_text(self.prepared(text), *PIECE.get(role, ()))
++        self._open(slot, _Stream(deque(pieces), voice, tags, seed, temperature, chunk_frames,
++                                 int(pause * self.meta["sample_rate"])))
++
++    def release(self, slot: int) -> None:
++        self._streams.pop(slot, None)
++
++    def _prefill(self, slot: int, stream: _Stream) -> _Piece:
++        m = self.meta
++        text = stream.pieces.popleft()
++        ids = self.tokens(text, stream.tags, prepared=True)
 +        tokens = ort.OrtValue.ortvalue_from_numpy(np.array([ids], np.int64), "cuda")
 +        emb, = _run_bound(self.text_cond, {"token_ids": tokens}, {"text_embeddings": "cuda"})
-+        st = self.voice_state(voice)
-+        if self._kv_cache is not None:
-+            st = self._kv_cache.start(st, emb.shape()[1])
-+        _, _, st = self._main(self._empty_seq, emb, st)
-         max_gen = int((len(ids) / m["tokens_per_second_estimate"] + m["gen_seconds_padding"]) * m["frame_rate"])
-+        # Drawing full rows up front preserves the seed and needs one upload per piece.
-+        noise = ort.OrtValue.ortvalue_from_numpy(
-+            (rng.standard_normal((max_gen, self.ldim)) * std).astype(np.float32), "cuda",
++        prefix = self.voice_state(stream.voice)
++        count = emb.shape()[1]
++        start = self._kv_cache.start(slot, prefix, count)
++        self._kv_cache.step(self.main, self._empty_seq, emb, [slot], [start])
++
++        # Restart the same noise sequence for each piece, independent of slot order.
++        limit = int((len(ids) / m["tokens_per_second_estimate"] + m["gen_seconds_padding"]) * m["frame_rate"])
++        rng = np.random.default_rng(stream.seed)
++        std = np.sqrt(m["temperature"] if stream.temperature is None else stream.temperature)
++        noise = (rng.standard_normal((limit, self.ldim)) * std).astype(np.float32)
++        return _Piece(
++            offset=start + count, sequence=self._bos, noise=ort.OrtValue.ortvalue_from_numpy(noise, "cuda"),
++            noise_step=self._first_step, pending=self._empty_seq, decoder=self._initial_dec,
++            limit=limit, after_eos=5 if len(text.split()) <= 4 else 3,
 +        )
-+        noise_step = self._first_step
-         after = (3 if len(text.split()) <= 4 else 1) + 2
++
++    def _backbone(self, ready: dict[int, _Piece]) -> tuple[ort.OrtValue, np.ndarray]:
++        size = len(ready)
++        if size not in self._empty_text_by_size:
++            self._empty_text_by_size[size] = ort.OrtValue.ortvalue_from_shape_and_type(
++                [size, 0, self.dim], np.float32, "cuda"
++            )
++        sequences = self._kv_cache.pack_frames([p.sequence for p in ready.values()])
++        return self._kv_cache.step(self.main, sequences, self._empty_text_by_size[size],
++                                   list(ready), [p.offset + p.frame for p in ready.values()])
++
++    def _advance(self, piece: _Piece, cond: ort.OrtValue, row: int, eos: float, chunk_frames: int) -> np.ndarray | None:
++        m = self.meta
++        if eos > m["eos_threshold"] and piece.frame >= m["min_frames_before_eos"]:
++            piece.limit = min(piece.limit, piece.frame + piece.after_eos)
++
++        # Flow and Mimi take one row. Bind its CUDA address without copying to the host.
++        io = self.flow.io_binding()
++        ptr = cond.data_ptr() + row * self.dim * np.dtype(np.float32).itemsize
++        io.bind_input("c", "cuda", 0, np.float32, [1, self.dim], ptr)
++        io.bind_ortvalue_input("s", self._s0)
++        io.bind_ortvalue_input("t", self._s1)
++        io.bind_ortvalue_input("noise", piece.noise)
++        io.bind_ortvalue_input("step", piece.noise_step)
++        io.bind_ortvalue_input("pending", piece.pending)
++        for name in ("sequence", "latents", "next_step"):
++            io.bind_output(name, "cuda")
++        self.flow.run_with_iobinding(io)
++        piece.sequence, piece.pending, piece.noise_step = io.get_outputs()
++        piece.frame += 1
++
++        # Flush the first frame immediately and the last partial chunk on the final step.
++        if piece.frame != 1 and piece.frame < piece.limit and piece.pending.shape()[1] < chunk_frames:
++            return None
++        audio, *piece.decoder = _run_bound(
++            self.dec, {"latent": piece.pending}, {"audio": "cpu"}, m["mimi_state_manifest"], piece.decoder,
++        )
++        piece.pending = self._empty_seq
++        samples = audio.numpy().reshape(-1)
++        if piece.frame == 1:
++            n = min(m["fade_in_samples"], len(samples))
++            samples[:n] *= np.linspace(0, 1, m["fade_in_samples"], dtype=np.float32)[:n]
++        return samples
++
++    def step(self, slots: list[int]) -> dict[int, Step | Exception]:
++        """Prefill separately, then run one backbone step for all ready frames."""
++        if len(set(slots)) != len(slots):
++            raise ValueError("Duplicate synthesis slot")
++        results: dict[int, Step | Exception] = {}
++        ready: dict[int, _Piece] = {}
++        for slot in slots:
++            try:
++                stream = self._streams[slot]
++                if stream.pause:
++                    results[slot] = Step(np.zeros(stream.pause_samples, np.float32))
++                    stream.pause = False
++                    continue
++                if stream.piece is None:
++                    if not stream.pieces:
++                        results[slot] = Step(done=True)
++                        continue
++                    stream.piece = self._prefill(slot, stream)
++                ready[slot] = stream.piece
++            except Exception as exc:
++                results[slot] = exc
++        if not ready:
++            return results
++
++        try:
++            cond, eos = self._backbone(ready)
++        except Exception as exc:
++            # Preserve pauses and prefill errors from slots outside this batch.
++            results.update(dict.fromkeys(ready, exc))
++            return results
++
++        for row, (slot, piece) in enumerate(ready.items()):
++            try:
++                stream = self._streams[slot]
++                audio = self._advance(piece, cond, row, eos[row], stream.chunk_frames)
++                if piece.frame == piece.limit:
++                    stream.piece = None
++                    stream.pause = bool(stream.pieces and stream.pause_samples)
++                results[slot] = Step(audio, done=stream.piece is None and not stream.pieces)
++            except Exception as exc:
++                results[slot] = exc
++        return results
++
++    def _drain(self):
++        try:
++            while True:
++                result = self.step([0])[0]
++                if isinstance(result, Exception):
++                    raise result
++                if result.audio is not None:
++                    yield result.audio
++                if result.done:
++                    return
++        finally:
++            self.release(0)
++
+     def speak(self, text: str, voice: str = "f1", role: str = "assistant", manner: str | None = None, pause: float = 0.25,
+               pace: str | None = None, serious: bool = False, hesitant: bool = False, **kw):
+-        """A text of any length with the role and the manner by name: yields 24 kHz float32 chunks. A longer text is
+-        spoken piece by piece (split_text), `pause` seconds apart; a sentence or a short paragraph is one piece."""
+-        tags = tags_for(role, manner, pace, serious, hesitant)
+-        gap = np.zeros(int(pause * self.meta["sample_rate"]), np.float32)
+-        for i, piece in enumerate(split_text(self.prepared(text), *PIECE.get(role, ()))):
+-            if i and len(gap):
+-                yield gap
+-            yield from self.stream(piece, tags, voice, prepared=True, **kw)
++        """Yield float32 audio for a whole request, including pauses between pieces."""
++        self.start(0, text, voice, role, manner, pause=pause, pace=pace, serious=serious, hesitant=hesitant, **kw)
++        yield from self._drain()
+
+@@ -229,46 +463,9 @@ class PocketONNX:
+                prepared: bool = False):
+-        """Yield float32 audio chunks (24 kHz) of one line: the first after one latent, then every chunk_frames."""
+-        m = self.meta
+-        rng = np.random.default_rng(seed)
+-        std = float(np.sqrt(m["temperature"] if temperature is None else temperature))
+-        ids = self.tokens(text, tags, prepared)
+-        emb = self.text_cond.run(None, {"token_ids": np.array([ids], np.int64)})[0]
+-        _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self.voice_state(voice))
+-        max_gen = int((len(ids) / m["tokens_per_second_estimate"] + m["gen_seconds_padding"]) * m["frame_rate"])
+-        after = (3 if len(text.split()) <= 4 else 1) + 2
 -        dstate = self._init(m["mimi_state_manifest"])
 -        seq = np.full((1, 1, self.ldim), np.nan, np.float32)
 -        empty = np.zeros((1, 0, self.dim), np.float32)
 -        s0, s1 = np.zeros((1, 1), np.float32), np.ones((1, 1), np.float32)
 -        pending, eos_step, first = [], None, True
-+        dstate = self._initial_dec
-+        seq, pending = self._bos, self._empty_seq
-+        eos_step, first = None, True
-
-         def decode(latents):
-             nonlocal dstate
+-
+-        def decode(latents):
+-            nonlocal dstate
 -            feed = {"latent": np.concatenate(latents, axis=1)}
 -            feed.update({x["input_name"]: s for x, s in zip(m["mimi_state_manifest"], dstate)})
 -            audio, *dstate = self.dec.run(None, feed)
 -            return audio.reshape(-1)
-+            audio, *dstate = _run_bound(
-+                self.dec, {"latent": latents}, {"audio": "cpu"}, m["mimi_state_manifest"], dstate,
-+            )
-+            return audio.numpy().reshape(-1)
-
-         for step in range(max_gen):
+-
+-        for step in range(max_gen):
 -            cond, eos, st = self._main(seq, empty, st)
-+            cond, eos, st = self._main(seq, self._empty_text, st)
-             if eos > m["eos_threshold"] and eos_step is None and step >= m["min_frames_before_eos"]:
-                 eos_step = step
-             if eos_step is not None and step >= eos_step + after:
-                 break
+-            if eos > m["eos_threshold"] and eos_step is None and step >= m["min_frames_before_eos"]:
+-                eos_step = step
+-            if eos_step is not None and step >= eos_step + after:
+-                break
 -            noise = (rng.standard_normal((1, self.ldim)) * std).astype(np.float32)
 -            latent = noise + self.flow.run(None, {"c": cond, "s": s0, "t": s1, "x": noise})[0]
 -            seq = latent[:, None, :]
 -            pending.append(seq)
 -            if first or len(pending) >= chunk_frames:
-+            seq, pending, noise_step = _run_bound(
-+                self.flow,
-+                {"c": cond, "s": self._s0, "t": self._s1, "noise": noise, "step": noise_step, "pending": pending},
-+                {"sequence": "cuda", "latents": "cuda", "next_step": "cuda"},
-+            )
-+            if first or pending.shape()[1] >= chunk_frames:
-                 audio = decode(pending)
+-                audio = decode(pending)
 -                pending = []
-+                pending = self._empty_seq
-                 if first:
-                     n = min(m["fade_in_samples"], len(audio))
-                     audio[:n] *= np.linspace(0, 1, m["fade_in_samples"], dtype=np.float32)[:n]
-                     first = False
-                 yield audio
+-                if first:
+-                    n = min(m["fade_in_samples"], len(audio))
+-                    audio[:n] *= np.linspace(0, 1, m["fade_in_samples"], dtype=np.float32)[:n]
+-                    first = False
+-                yield audio
 -        if pending:
-+        if pending.shape()[1]:
-             yield decode(pending)
+-            yield decode(pending)
++        """Yield float32 audio for a single piece with explicit tags."""
++        if not prepared:
++            text = self.prepared(text)
++        self._open(0, _Stream(deque([text]), voice, tags, seed, temperature, chunk_frames))
++        yield from self._drain()
+
+
+ def main() -> None:
