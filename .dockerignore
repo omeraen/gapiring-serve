@@ -1,16 +1,43 @@
+# Git and editor settings
 .git
-.env
-.env.*
-.venv
-.wheels
-**/__pycache__
-.pytest_cache
-.ruff_cache
-tests
-*.pcm
-*.wav
-model-cache
-gapi_tts_cuda
-*.onnx
-*.onnx.data
-flow_lm_main.data
+.gitignore
+.idea/
+.vscode/
+
+# Virtual environments and local settings
+**/.venv/
+**/venv/
+**/env/
+**/.env
+**/.env.*
+
+# Python caches, build artifacts, and logs
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/*.egg
+build/
+dist/
+**/*.log
+
+# Tests, coverage, and static analysis
+tests/
+benchmarks/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.tox/
+**/.nox/
+**/.coverage
+**/.coverage.*
+coverage.xml
+htmlcov/
+
+# Gapiring downloads the weights at runtime.
+models/
+
+# Development files
+Dockerfile
+.dockerignore
+docker-compose*.yml
+docker-compose*.yaml

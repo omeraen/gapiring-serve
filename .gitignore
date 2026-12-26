@@ -1,16 +1,35 @@
+# Virtual environments and local settings
+.venv/
+venv/
+env/
 .env
 .env.*
 !.env.example
-.venv/
-.wheels/
+
+# Python caches and compiled modules
 __pycache__/
-.pytest_cache/
-.ruff_cache/
 *.py[cod]
-*.pcm
-*.wav
-model-cache/
-gapi_tts_cuda/
-*.onnx
-*.onnx.data
-flow_lm_main.data
+*.so
+
+# Build and packaging artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Tests, coverage, and static analysis
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Logs
+*.log
+
+models/
+tmp/

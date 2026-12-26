@@ -1,36 +1,12 @@
 services:
-  api:
-    container_name: gapiring-tts-api
+  tts:
     build: .
-    environment:
-      TTS_API_KEY: "${TTS_API_KEY}"
-      MAX_INPUT_CHARS: "${MAX_INPUT_CHARS}"
-      HF_TOKEN: "${HF_TOKEN}"
     ports:
-      - "${HOST_PORT}:8000"
+      - "${API_PORT}:8000"
+    environment:
+      GAPIRING_BUFFER_SIZE: ${GAPIRING_BUFFER_SIZE:-4}
     volumes:
-      - model-cache:/model-cache
-    deploy:
-      resources:
-        reservations:
-          devices:
-            -
-              driver: nvidia
-              capabilities:
-                - gpu
-              device_ids:
-                - "${TTS_GPU_ID}"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/health', headers={'Authorization': 'Bearer ' + os.environ['TTS_API_KEY']}), timeout=3).close()"
-      start_period: 10m
-      interval: 10m
-      timeout: 5s
-      retries: 3
-    restart: unless-stopped
+      - huggingface_cache:/var/cache/huggingface
 
 volumes:
-  model-cache:
+  huggingface_cache:

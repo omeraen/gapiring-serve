@@ -1,0 +1,108 @@
+import asyncio
+import logging
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from email.message import Message
+from time import perf_counter
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import Message as ASGIMessage
+
+from app.api import router
+from app.api.openapi import document_voices
+from app.config import Settings
+from app.core.engine import SpeechEngine
+from app.core.worker import SynthesisWorker
+from app.errors import error_response, register_handlers
+
+logger = logging.getLogger("uvicorn.error")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    settings = Settings()
+    app.state.worker = None
+
+    async def load() -> None:
+        started = perf_counter()
+        try:
+            engine = await run_in_threadpool(SpeechEngine)
+            worker = SynthesisWorker(engine, buffer_size=settings.buffer_size)
+            document_voices(app, worker.voices)
+        except Exception:
+            logger.exception("Failed to initialize the speech model")
+            return
+        tasks.create_task(worker.run())
+        app.state.worker = worker
+        logger.info("Speech model loaded and warmed up in %.3f s", perf_counter() - started)
+
+    async with asyncio.TaskGroup() as tasks:
+        loader = tasks.create_task(load())
+        try:
+            yield
+        finally:
+            await loader
+            worker = app.state.worker
+            app.state.worker = None
+            app.openapi_schema = None
+            if worker is not None:
+                await worker.close()
+
+
+def is_json(request: Request) -> bool:
+    header = Message()
+    header["content-type"] = request.headers.get("content-type", "")
+    return (
+        header.get_content_type() == "application/json"
+        and header.get_content_charset("utf-8") == "utf-8"
+    )
+
+
+class RequestMiddleware:
+    """Check readiness and media type before FastAPI attempts to parse the body."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        request.state.request_id = f"req_{uuid4().hex}"
+        path = scope["path"].removeprefix(scope.get("root_path", ""))
+        if path.startswith("/v1/"):
+            if getattr(request.app.state, "worker", None) is None:
+                response = error_response(
+                    request, 503, "model_unavailable", "The speech model is not available."
+                )
+                await response(scope, receive, send)
+                return
+            if request.method == "POST" and not is_json(request):
+                response = error_response(
+                    request, 415, "unsupported_media_type", "Use application/json with UTF-8."
+                )
+                await response(scope, receive, send)
+                return
+
+        async def send_with_id(message: ASGIMessage) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Request-ID"] = request.state.request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except ClientDisconnect:
+            return
+
+
+app = FastAPI(title="Gapiring TTS", version="1.0", lifespan=lifespan)
+app.add_middleware(RequestMiddleware)
+register_handlers(app)
+app.include_router(router)

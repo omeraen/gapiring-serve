@@ -1,90 +1,145 @@
 import json
-from collections.abc import Generator
+import socket
+import threading
+import time
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
-import gapiring
+import httpx2 as httpx
 import numpy as np
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
+from numpy.typing import NDArray
 
-from gapi_tts.config import MODEL_VARIANT, Settings
-from gapi_tts.cuda_runtime import ValidatedContext
-from gapi_tts.main import create_app
-from gapi_tts.synthesis import Synthesizer
+from app.main import app
+
+DATA: dict[str, Any] = {
+    "text": "Salom!",
+    "voice": "f1",
+    "role": "assistant",
+    "manner": "neutral",
+    "serious": False,
+    "hesitant": False,
+    "normalize": "literary",
+}
+POSTS = ("/v1/speech", "/v1/speech/stream")
+CHUNKS = (
+    np.array([-1.1, -1, -0.5, 0, 0.5, 1, 1.1], dtype=np.float32),
+    np.array([0.1, -0.1], dtype=np.float32),
+)
+Audio = Iterator[NDArray[np.float32]]
 
 
-@pytest.fixture
-def bundle(tmp_path: Path) -> Path:
-    bundle = tmp_path / MODEL_VARIANT
-    (bundle / "voices").mkdir(parents=True)
-    (bundle / "bundle.json").write_text(json.dumps({
-        "latent_dim": 32, "conditioning_dim": 1024,
-    }))
-    for graph in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"):
-        (bundle / f"{graph}.onnx").touch()
-    for voice in gapiring.VOICES:
-        (bundle / "voices" / f"{voice}.npy").touch()
-    return bundle
-
-
-class FakeEngine:
-    meta = {"temperature": 0.42}
+class FakeGapiring:
+    voices: tuple[str, ...] = ("f1", "m1")
 
     def __init__(self) -> None:
-        self.calls: list[dict] = []
-        self.context_calls: list[dict] = []
-        self.contexts: list[ValidatedContext] = []
-        self.closed = 0
-        self.close_calls = 0
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.loads = 0
+        self.generate: Callable[[str], Audio] = lambda text: iter(CHUNKS)
 
-    def validate_context(self, text: str, tags: str, voice: str) -> ValidatedContext:
-        self.context_calls.append(dict(text=text, tags=tags, voice=voice))
-        context = ((len(self.context_calls),), 1, 67)
-        self.contexts.append(context)
-        return context
+    def load(self, model: str, **kwargs: Any) -> "FakeGapiring":
+        assert model == "large"
+        assert kwargs["precision"] == "full" and kwargs["normalize"] is None
+        self.loads += 1
+        return self
 
-    def close(self) -> None:
-        self.close_calls += 1
-
-    def stream(self, text: str, **params) -> Generator[np.ndarray, None, None]:
-        self.calls.append({"text": text, **params})
-        try:
-            yield np.array([-1.5, -0.5, 0, 0.5], dtype=np.float32)
-            yield np.array([1, 1.5], dtype=np.float32)
-        finally:
-            self.closed += 1
+    def stream(self, text: str, **kwargs: Any) -> Audio:
+        self.calls.append((text, kwargs))
+        return self.generate(text)
 
 
 @pytest.fixture
-def engine() -> FakeEngine:
-    return FakeEngine()
-
-
-@pytest.fixture
-def synthesizer(engine) -> Synthesizer:
-    return Synthesizer(engine)
-
-
-@pytest.fixture
-def client(synthesizer):
-    app = create_app(Settings(api_key="test-local-key", max_input_chars=4096), load_synthesizer=lambda: synthesizer)
-    with TestClient(app) as client:
-        yield client
-
-
-@pytest.fixture
-def auth() -> dict[str, str]:
-    return {"Authorization": "Bearer test-local-key"}
-
-
-@pytest.fixture
-def payload() -> dict:
-    return {
-        "input": "Assalomu alaykum!",
-        "voice": "f1",
-        "role": "assistant",
-        "manner": "warm",
-        "pause": 0.25,
-        "normalize": "literary",
-        "response_format": "pcm",
+def model_dir(tmp_path: Path) -> Path:
+    folder = tmp_path / "large"
+    folder.mkdir()
+    for graph in ("text_conditioner", "flow_lm_main", "flow_lm_flow", "mimi_decoder"):
+        (folder / f"{graph}.onnx").touch()
+    (folder / "voices").mkdir()
+    shape = (1, 65, 1024)
+    for voice in FakeGapiring.voices:
+        np.save(folder / "voices" / voice, np.ones(shape, np.float32))
+    bundle = {
+        "schema": "gapiring-v2",
+        "model": "Gapiring Large v2",
+        "sample_rate": 24000,
+        "samples_per_frame": 1920,
+        "voice_shapes": {voice: shape for voice in FakeGapiring.voices},
     }
+    (folder / "bundle.json").write_text(json.dumps(bundle))
+    return folder
+
+
+@pytest.fixture
+def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path) -> FakeGapiring:
+    def fetch(model: str, *, precision: str) -> Path:
+        assert model == "large" and precision == "full"
+        return model_dir.parent
+
+    fake = FakeGapiring()
+    monkeypatch.setattr("gapiring.fetch", fetch)
+    monkeypatch.setattr("app.core.engine.Gapiring", fake.load)
+    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
+    return fake
+
+
+def wait_until(condition: Callable[[], bool], timeout: float = 5) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "Condition did not become true in time"
+        time.sleep(0.01)
+
+
+def wait_ready(client: httpx.Client, timeout: float = 5) -> None:
+    wait_until(lambda: client.get("/v1/voices").status_code == 200, timeout)
+
+
+@pytest.fixture
+def client(model: FakeGapiring) -> Iterator[TestClient]:
+    with TestClient(app) as client:
+        wait_ready(client)
+        assert model.loads == 1
+        assert [options["voice"] for _, options in model.calls] == ["f1", "m1"]
+        model.calls.clear()
+        yield client
+    assert app.state.worker is None
+
+
+@contextmanager
+def live_server() -> Generator[httpx.Client, None, None]:
+    config = uvicorn.Config(app, log_config=None, access_log=False, timeout_graceful_shutdown=3)
+    server = uvicorn.Server(config)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            wait_until(lambda: server.started)
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30
+            ) as client:
+                yield client
+        finally:
+            server.should_exit = True
+            thread.join(timeout=15)
+            assert not thread.is_alive()
+
+
+def check_error(
+    response: httpx.Response, status: int, code: str, field: str | None = None
+) -> dict[str, Any]:
+    assert response.status_code == status, response.content[:500]
+    assert response.headers["content-type"] == "application/json"
+    body = response.json()
+    assert body["request_id"] == response.headers["x-request-id"]
+    assert body["request_id"].startswith("req_")
+    error = body["error"]
+    assert error["code"] == code
+    assert error["message"].isascii() and any(c.isalpha() for c in error["message"])
+    if field:
+        assert error["field"] == field
+    return error
