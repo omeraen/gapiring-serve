@@ -127,7 +127,7 @@ class RequestMiddleware:
             return
 
 
-app = FastAPI(title="Gapiring TTS", version="1.0", lifespan=lifespan)
+app = FastAPI(title="Gapiring Serve", version="1.0", lifespan=lifespan)
 app.add_middleware(RequestMiddleware)
 register_handlers(app)
 app.include_router(router)
