@@ -5,6 +5,7 @@ services:
     ports:
       - "${API_PORT}:8000"
     environment:
+      GPU_MEM: "${GPU_MEM}"
       GAPIRING_BUFFER_SIZE: "${GAPIRING_BUFFER_SIZE}"
     volumes:
       - huggingface_cache:/var/cache/huggingface

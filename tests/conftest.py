@@ -44,6 +44,8 @@ class FakeGapiring:
     def load(self, model: str, **kwargs: Any) -> "FakeGapiring":
         assert model == "large"
         assert kwargs["precision"] == "full" and kwargs["normalize"] is None
+        options = kwargs["session_options"]
+        assert options.get_session_config_entry("session.use_env_allocators") == "1"
         self.loads += 1
         return self
 
@@ -82,6 +84,9 @@ def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path) -> FakeGapiring:
     fake = FakeGapiring()
     monkeypatch.setattr("gapiring.fetch", fetch)
     monkeypatch.setattr("app.core.engine.Gapiring", fake.load)
+    monkeypatch.setattr("app.core.gpu._total_cuda_memory", lambda: 16 * 1024**3)
+    monkeypatch.setattr("app.core.gpu._register_arena", lambda limit_bytes: None)
+    monkeypatch.setenv("GPU_MEM", "1.0")
     monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
     return fake
 

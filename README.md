@@ -1,6 +1,6 @@
 # Gapiring TTS v2
 
-HTTP-сервис для синтеза узбекской речи на CPU с моделью Gapiring Large v2 FP32.
+HTTP-сервис для синтеза узбекской речи на GPU NVIDIA с моделью Gapiring Large v2 FP32.
 Один запрос возвращает WAV или поток PCM S16LE. Оба формата используют моно, 24 000 Гц и 16 бит на отсчёт.
 
 При первом запуске библиотека Gapiring скачивает [модель](https://huggingface.co/islomov/gapi-uz-gapiring-v2/tree/main/large)
@@ -10,23 +10,33 @@ HTTP-сервис для синтеза узбекской речи на CPU с 
 
 ## Docker Compose
 
+На хосте нужны драйвер NVIDIA и доступ Docker к GPU. При первом запуске создайте
+`.env` по образцу [.env.example](.env.example) и укажите видеокарту и долю её памяти.
+
 ```bash
+test -f .env || cp .env.example .env
 docker compose up --build
 ```
 
-По умолчанию Compose публикует порт `8000` на всех сетевых интерфейсах хоста. Веса загружаются при запуске контейнера.
+С настройками из шаблона Compose публикует порт `8000` на всех сетевых интерфейсах хоста. Веса загружаются при запуске контейнера.
 Кеш Hugging Face хранится в именованном томе `huggingface_cache`, подключённом к `/var/cache/huggingface`.
 Подготавливать каталог `./models` на хосте не требуется.
 Команда `docker compose down` останавливает сервис и сохраняет том.
 
 ## Локальный запуск
 
-Понадобятся Python 3.11 и uv. Из корня проекта выполните команды в Bash.
+Понадобятся Linux, драйвер NVIDIA, Python 3.11 и uv. Для сборки wheel используйте
+стадию Docker с патчем Gapiring. Пересоберите wheel после изменения патча.
+Для GPU создайте отдельное окружение без CPU-пакета `onnxruntime`.
 
 ```bash
+test -f .env || cp .env.example .env
+mkdir -p dist
+builder=$(docker build -q --target gapiring-builder .)
+docker run --rm "$builder" cat /dist/gapiring-0.2.1-py3-none-any.whl > dist/gapiring-0.2.1-py3-none-any.whl
 test -x .venv/bin/python || uv venv --python 3.11 .venv
 .venv/bin/python -c 'import sys; print(sys.executable, sys.version)'
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python --reinstall-package gapiring -r requirements.txt
 .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --timeout-graceful-shutdown 5
 ```
 
@@ -135,12 +145,26 @@ HTTP 200 для потока отправляется после получен�
 
 ## Настройки и выполнение запросов
 
-По умолчанию используются значения из таблицы. Для переопределения задайте переменные окружения
-или создайте `.env` по образцу [.env.example](.env.example). Переменные окружения имеют приоритет.
+Задайте переменные окружения или создайте `.env` по образцу [.env.example](.env.example).
+Переменные окружения имеют приоритет.
 
-| Переменная | По умолчанию | Назначение |
+| Переменная | В шаблоне | Назначение |
 | --- | --- | --- |
+| `API_PORT` | `8000` | Порт на хосте для Docker Compose |
+| `TTS_GPU_ID` | `0` | Видеокарта, которую Compose передаёт контейнеру |
+| `GPU_MEM` | `1.0` | Обязательная доля общей видеопамяти, видимой CUDA. Допустимо `0 < GPU_MEM <= 1` |
 | `GAPIRING_BUFFER_SIZE` | `4` | Число готовых блоков PCM в буфере запроса |
+
+При запуске сервис умножает полный объём памяти устройства `cuda:0` на `GPU_MEM`.
+Текущий объём свободной памяти на расчёт не влияет. Из бюджета сервис оставляет
+10% (минимум 256 МиБ) на контекст CUDA и другие расходы. Остаток задаёт единый
+лимит пула памяти ONNX Runtime для всех четырёх графов. Например, при 16 ГиБ
+и `GPU_MEM=0.25` бюджет составит 4 ГиБ, а лимит пула — около 3,6 ГиБ.
+
+Лимит не резервирует память заранее. Расходы вне пула могут увеличить общее
+потребление процесса. Если памяти не хватит для загрузки или прогрева, `/v1/voices`
+вернёт 503. Проверьте строку `GPU_MEM` в журнале запуска и занятость GPU.
+После изменения `.env` пересоздайте контейнер командой `docker compose up -d`.
 
 Для каждого запроса на синтез сервис запускает задачу в общей группе AnyIO. Оба POST используют
 один `CapacityLimiter(1)`, поэтому подготовка текста и синтез выполняются в рабочем потоке
@@ -158,7 +182,7 @@ HTTP 200 для потока отправляется после получен�
 ## Тесты
 
 ```bash
-uv pip install --python .venv/bin/python -r requirements-test.txt
+uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -qs tests/integration_model.py
 ```

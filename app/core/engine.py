@@ -11,6 +11,7 @@ from gapiring.engine import PIECE, pocket_text, split_text
 
 from app.audio.encoder import encode_pcm
 from app.core.catalog import MODEL_NAME
+from app.core.gpu import cuda_session_options
 from app.errors import InvalidText
 from app.schemas import SpeechRequest
 
@@ -81,11 +82,14 @@ def prepare_text(payload: SpeechRequest) -> str:
 
 
 class SpeechEngine:
-    def __init__(self) -> None:
+    def __init__(self, gpu_mem: float) -> None:
+        options = cuda_session_options(gpu_mem)
         # Resolve the snapshot once so validation and inference use the same files.
         model_dir = gapiring.fetch("large", precision="full") / "large"
         declared_voices = _check_bundle(model_dir)
-        self._tts = Gapiring("large", path=model_dir, precision="full", normalize=None)
+        self._tts = Gapiring(
+            "large", path=model_dir, precision="full", normalize=None, session_options=options
+        )
         self.voices = tuple(self._tts.voices)
         if set(self.voices) != declared_voices:
             raise ValueError("Loaded voices do not match the model bundle.")

@@ -30,7 +30,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     async def load() -> None:
         started = perf_counter()
         try:
-            engine = await anyio.to_thread.run_sync(SpeechEngine)
+            engine = await anyio.to_thread.run_sync(SpeechEngine, settings.gpu_mem)
             if tasks.cancel_scope.cancel_called:
                 return
             worker = SynthesisWorker(engine, buffer_size=settings.buffer_size, tasks=tasks)

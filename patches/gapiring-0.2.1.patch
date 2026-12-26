@@ -10,17 +10,39 @@ diff --git a/pyproject.toml b/pyproject.toml
  
  [project.scripts]
  gapiring = "gapiring.cli:main"
+diff --git a/src/gapiring/__init__.py b/src/gapiring/__init__.py
+--- a/src/gapiring/__init__.py
++++ b/src/gapiring/__init__.py
+@@ -106,5 +106,5 @@ class Gapiring:
+     def __init__(self, model: str | None = None, *, precision: str | None = None, threads: int = 2, dictionary: bool | None = None,
+                  normalize: str | None = "literary", path: str | Path | None = None, revision: str | None = None, token: str | None = None,
+-                 repo_id: str | None = None):
++                 repo_id: str | None = None, session_options):
+         if path and repo_id:
+             raise ValueError("give path or repo_id, not both")
+@@ -137,3 +137,3 @@ class Gapiring:
+             raise FileNotFoundError(f"no voices (voices/*.npy) in {folder}")
+-        self._tts = PocketONNX(folder, threads=threads, suffix=suffix, normalize=normalize)
++        self._tts = PocketONNX(folder, session_options, threads=threads, suffix=suffix, normalize=normalize)
+
 diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 --- a/src/gapiring/engine.py
 +++ b/src/gapiring/engine.py
-@@ -163,5 +163,6 @@ class PocketONNX:
+@@ -145,4 +145,4 @@
+ class PocketONNX:
+-    def __init__(self, bundle: str | Path, threads: int = 2, suffix: str = "", lexicon: str | Path | None = None,
+-                 normalize: str | None = None):
++    def __init__(self, bundle: str | Path, session_options: ort.SessionOptions, threads: int = 2, suffix: str = "",
++                 lexicon: str | Path | None = None, normalize: str | None = None):
+         from tokenizers import Tokenizer
+@@ -163,5 +163,5 @@ class PocketONNX:
          self.dir = Path(bundle)
          self.meta = json.loads((self.dir / "bundle.json").read_text())
-+        ort.preload_dlls(directory="")
-         opt = ort.SessionOptions()
+-        opt = ort.SessionOptions()
++        opt = session_options
          opt.intra_op_num_threads, opt.inter_op_num_threads = threads, 1
          opt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-@@ -170,7 +171,11 @@ class PocketONNX:
+@@ -170,7 +170,11 @@ class PocketONNX:
              path = next((p for s in (suffix, "", "_int8") if (p := self.dir / f"{name}{s}.onnx").exists()), None)
              if path is None:
                  raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
