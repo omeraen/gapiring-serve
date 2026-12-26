@@ -12,8 +12,10 @@ import httpx2 as httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.audio.encoder import encode_pcm
+from app.config import Settings
 from app.core.engine import SpeechEngine
 from app.core.worker import SynthesisWorker
 from app.errors import SynthesisFailed
@@ -39,6 +41,18 @@ def http_client(model: FakeGapiring) -> Iterator[httpx.Client]:
         wait_ready(client)
         model.calls.clear()
         yield client
+
+
+@pytest.mark.usefixtures("settings_env")
+def test_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GAPIRING_BUFFER_SIZE", raising=False)
+    with pytest.raises(ValidationError, match="buffer_size"):
+        Settings(_env_file=None)
+    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "0")
+    with pytest.raises(ValidationError, match="buffer_size"):
+        Settings(_env_file=None)
+    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
+    assert Settings(_env_file=None).buffer_size == 1
 
 
 def test_encoding_and_generator_errors(

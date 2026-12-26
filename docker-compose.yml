@@ -4,9 +4,8 @@ services:
     restart: unless-stopped
     ports:
       - "${API_PORT}:8000"
-    environment:
-      GPU_MEM: "${GPU_MEM}"
-      GAPIRING_BUFFER_SIZE: "${GAPIRING_BUFFER_SIZE}"
+    env_file:
+      - .env
     volumes:
       - huggingface_cache:/var/cache/huggingface
     deploy:

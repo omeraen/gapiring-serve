@@ -76,7 +76,14 @@ def model_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path) -> FakeGapiring:
+def settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GPU_MEM", "1.0")
+    monkeypatch.setenv("GAPIRING_KV_CACHE_SIZE", "1024")
+    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
+
+
+@pytest.fixture
+def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path, settings_env: None) -> FakeGapiring:
     def fetch(model: str, *, precision: str) -> Path:
         assert model == "large" and precision == "full"
         return model_dir.parent
@@ -86,8 +93,6 @@ def model(monkeypatch: pytest.MonkeyPatch, model_dir: Path) -> FakeGapiring:
     monkeypatch.setattr("app.core.engine.Gapiring", fake.load)
     monkeypatch.setattr("app.core.gpu._total_cuda_memory", lambda: 16 * 1024**3)
     monkeypatch.setattr("app.core.gpu._register_arena", lambda limit_bytes: None)
-    monkeypatch.setenv("GPU_MEM", "1.0")
-    monkeypatch.setenv("GAPIRING_BUFFER_SIZE", "1")
     return fake
 
 

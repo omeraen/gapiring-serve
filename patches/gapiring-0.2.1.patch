@@ -12,12 +12,12 @@ diff --git a/src/gapiring/__init__.py b/src/gapiring/__init__.py
 @@ -107,3 +107,3 @@ class Gapiring:
                   normalize: str | None = "literary", path: str | Path | None = None, revision: str | None = None, token: str | None = None,
 -                 repo_id: str | None = None):
-+                 repo_id: str | None = None, session_options):
++                 repo_id: str | None = None, session_options, kv_cache):
          if path and repo_id:
 @@ -137,3 +137,3 @@ class Gapiring:
              raise FileNotFoundError(f"no voices (voices/*.npy) in {folder}")
 -        self._tts = PocketONNX(folder, threads=threads, suffix=suffix, normalize=normalize)
-+        self._tts = PocketONNX(folder, session_options, threads=threads, suffix=suffix, normalize=normalize)
++        self._tts = PocketONNX(folder, session_options, kv_cache, threads=threads, suffix=suffix, normalize=normalize)
 
 diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 --- a/src/gapiring/engine.py
@@ -75,19 +75,22 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
  class PocketONNX:
 -    def __init__(self, bundle: str | Path, threads: int = 2, suffix: str = "", lexicon: str | Path | None = None,
 -                 normalize: str | None = None):
-+    def __init__(self, bundle: str | Path, session_options: ort.SessionOptions, threads: int = 2, suffix: str = "",
-+                 lexicon: str | Path | None = None, normalize: str | None = None):
++    def __init__(self, bundle: str | Path, session_options: ort.SessionOptions, kv_cache, threads: int = 2,
++                 suffix: str = "", lexicon: str | Path | None = None, normalize: str | None = None):
          from tokenizers import Tokenizer
 @@ -164,3 +212,3 @@ class PocketONNX:
          self.meta = json.loads((self.dir / "bundle.json").read_text())
 -        opt = ort.SessionOptions()
 +        opt = session_options
          opt.intra_op_num_threads, opt.inter_op_num_threads = threads, 1
-@@ -172,28 +220,48 @@ class PocketONNX:
+@@ -172,28 +220,54 @@ class PocketONNX:
                  raise FileNotFoundError(f"{name}*.onnx not in {self.dir}")
 -            return ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
-+            source = _streaming_flow(path, self.meta["latent_dim"]) if name == "flow_lm_flow" else str(path)
-+            ort_session = ort.InferenceSession(source, opt, providers=["CUDAExecutionProvider"])
++            if name == "flow_lm_main" and kv_cache is not None:
++                ort_session = kv_cache.backbone(path, self.meta["flow_lm_state_manifest"], opt)
++            else:
++                source = _streaming_flow(path, self.meta["latent_dim"]) if name == "flow_lm_flow" else str(path)
++                ort_session = ort.InferenceSession(source, opt, providers=["CUDAExecutionProvider"])
 +            if "CUDAExecutionProvider" not in ort_session.get_providers():
 +                raise RuntimeError("CUDA execution provider is unavailable")
 +            ort_session.disable_fallback()
@@ -97,15 +100,16 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
          self.tok = Tokenizer.from_file(str(self.dir / "tokenizer.json"))
          self.ldim, self.dim = self.meta["latent_dim"], self.meta["conditioning_dim"]
 -        self.voices: dict[str, list[np.ndarray]] = {}
-+        self.voices: dict[str, list[ort.OrtValue]] = {}
-+        # Shared read-only inputs. Each stream gets its own output OrtValues.
++        self._kv_cache = kv_cache
++        self.voices = {}
++        # Shared read-only inputs. The static KV workspace is reused across pieces.
 +        self._empty_seq = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.ldim], np.float32, "cuda")
 +        self._empty_text = ort.OrtValue.ortvalue_from_shape_and_type([1, 0, self.dim], np.float32, "cuda")
 +        self._bos = ort.OrtValue.ortvalue_from_numpy(np.full((1, 1, self.ldim), np.nan, np.float32), "cuda")
 +        self._s0 = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, 1), np.float32), "cuda")
 +        self._s1 = ort.OrtValue.ortvalue_from_numpy(np.ones((1, 1), np.float32), "cuda")
 +        self._first_step = ort.OrtValue.ortvalue_from_numpy(np.zeros(1, np.int64), "cuda")
-+        self._initial_main = self._init(self.meta["flow_lm_state_manifest"])
++        self._initial_main = self._init(self.meta["flow_lm_state_manifest"]) if kv_cache is None else None
 +        self._initial_dec = self._init(self.meta["mimi_state_manifest"])
 
      @staticmethod
@@ -128,7 +132,9 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 -        feed.update({m["input_name"]: s for m, s in zip(self.meta["flow_lm_state_manifest"], states)})
 -        cond, eos, *new = self.main.run(None, feed)
 -        return cond, float(eos.reshape(-1)[0]), new
-+    def _main(self, sequence: ort.OrtValue, text_emb: ort.OrtValue, states: list[ort.OrtValue]):
++    def _main(self, sequence: ort.OrtValue, text_emb: ort.OrtValue, states):
++        if self._kv_cache is not None:
++            return self._kv_cache.run(self.main, sequence, text_emb, states)
 +        cond, eos, *new = _run_bound(
 +            self.main, {"sequence": sequence, "text_embeddings": text_emb},
 +            {"conditioning": "cuda", "eos_logit": "cpu"}, self.meta["flow_lm_state_manifest"], states,
@@ -136,20 +142,23 @@ diff --git a/src/gapiring/engine.py b/src/gapiring/engine.py
 +        return cond, eos.numpy().item(), new
 
 -    def voice_state(self, voice: str) -> list[np.ndarray]:
-+    def voice_state(self, voice: str) -> list[ort.OrtValue]:
++    def voice_state(self, voice: str):
          """The voice's conditioning (precomputed from its fixed clip, voices/<voice>.npy) run through the backbone once."""
          if voice not in self.voices:
              emb = np.load(self.dir / "voices" / f"{voice}.npy").astype(np.float32)
 -            _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self._init(self.meta["flow_lm_state_manifest"]))
 +            _, _, st = self._main(self._empty_seq, ort.OrtValue.ortvalue_from_numpy(emb, "cuda"), self._initial_main)
              self.voices[voice] = st
-@@ -234,38 +302,43 @@ class PocketONNX:
+@@ -234,38 +308,46 @@ class PocketONNX:
          ids = self.tokens(text, tags, prepared)
 -        emb = self.text_cond.run(None, {"token_ids": np.array([ids], np.int64)})[0]
 -        _, _, st = self._main(np.zeros((1, 0, self.ldim), np.float32), emb, self.voice_state(voice))
 +        tokens = ort.OrtValue.ortvalue_from_numpy(np.array([ids], np.int64), "cuda")
 +        emb, = _run_bound(self.text_cond, {"token_ids": tokens}, {"text_embeddings": "cuda"})
-+        _, _, st = self._main(self._empty_seq, emb, self.voice_state(voice))
++        st = self.voice_state(voice)
++        if self._kv_cache is not None:
++            st = self._kv_cache.start(st, emb.shape()[1])
++        _, _, st = self._main(self._empty_seq, emb, st)
          max_gen = int((len(ids) / m["tokens_per_second_estimate"] + m["gen_seconds_padding"]) * m["frame_rate"])
 +        # Drawing full rows up front preserves the seed and needs one upload per piece.
 +        noise = ort.OrtValue.ortvalue_from_numpy(

@@ -17,44 +17,6 @@ from app.schemas import SpeechRequest
 from .conftest import DATA, POSTS, live_server, wait_ready
 
 
-def test_cuda_intermediates_and_stream_restart(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = set()
-    bind = ort.IOBinding.bind_ortvalue_input
-    run = ort.InferenceSession.run_with_iobinding
-    as_numpy = ort.OrtValue.numpy
-
-    def check_input(binding: ort.IOBinding, name: str, value: ort.OrtValue) -> None:
-        assert value.device_name().lower() == "cuda", name
-        bind(binding, name, value)
-
-    def check_outputs(session: ort.InferenceSession, binding: ort.IOBinding) -> None:
-        run(session, binding)
-        for spec, value in zip(session.get_outputs(), binding.get_outputs(), strict=True):
-            device = "cpu" if spec.name in {"audio", "eos_logit"} else "cuda"
-            assert value.device_name().lower() == device, spec.name
-            seen.add(spec.name)
-
-    def host_only(value: ort.OrtValue) -> np.ndarray:
-        assert value.device_name().lower() == "cpu"
-        return as_numpy(value)
-
-    monkeypatch.setattr(ort.IOBinding, "bind_ortvalue_input", check_input)
-    monkeypatch.setattr(ort.InferenceSession, "run_with_iobinding", check_outputs)
-    monkeypatch.setattr(ort.OrtValue, "numpy", host_only)
-    engine = SpeechEngine(Settings().gpu_mem)
-    request = SpeechRequest(**(DATA | {"text": "Salom! Sizga qanday yordam beray?"}))
-    expected = list(engine.stream(request))
-    assert {"text_embeddings", "conditioning", "sequence", "latents", "next_step", "audio"} <= seen
-    assert len(expected[0]) == 1920 * 2
-    assert all(len(block) == 3 * 1920 * 2 for block in expected[1:-1])
-
-    # Cancelling a stream must leave the cached voice and decoder initial state intact.
-    partial = engine.stream(request)
-    assert next(partial) == expected[0]
-    partial.close()
-    assert list(engine.stream(request)) == expected
-
-
 def test_local_fp32_over_http() -> None:
     started = time.perf_counter()
     with live_server() as client:
@@ -97,3 +59,87 @@ def test_local_fp32_over_http() -> None:
         peak_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         print(f"Peak RSS including pytest, Uvicorn and client: {peak_kib / 1024:.1f} MiB")
     assert app.state.worker is None
+
+
+def test_cuda_intermediates_and_stream_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = set()
+    raw_inputs = {}
+    addresses = set()
+    bind_raw = ort.IOBinding.bind_input
+    bind = ort.IOBinding.bind_ortvalue_input
+    run = ort.InferenceSession.run_with_iobinding
+    as_numpy = ort.OrtValue.numpy
+
+    def check_raw(binding, name, device_type, device_id, element_type, shape, buffer_ptr):
+        assert (device_type, device_id) == ("cuda", 0)
+        if name.startswith("state_"):
+            assert element_type == np.float32 and shape[1:] == [1, 16, 64]
+            raw_inputs["out_" + name] = buffer_ptr
+        bind_raw(binding, name, device_type, device_id, element_type, shape, buffer_ptr)
+
+    def check_input(binding: ort.IOBinding, name: str, value: ort.OrtValue) -> None:
+        assert value.device_name().lower() == "cuda", name
+        bind(binding, name, value)
+
+    def check_outputs(session: ort.InferenceSession, binding: ort.IOBinding) -> None:
+        run(session, binding)
+        if raw_inputs:
+            assert len(raw_inputs) == len(set(raw_inputs.values())) == 48
+            addresses.add(tuple(raw_inputs.values()))
+        for spec, value in zip(session.get_outputs(), binding.get_outputs(), strict=True):
+            device = "cpu" if spec.name in {"audio", "eos_logit"} else "cuda"
+            assert value.device_name().lower() == device, spec.name
+            if spec.name in raw_inputs:
+                assert value.data_ptr() == raw_inputs.pop(spec.name)
+            seen.add(spec.name)
+        assert not raw_inputs
+
+    def host_only(value: ort.OrtValue) -> np.ndarray:
+        assert value.device_name().lower() == "cpu"
+        return as_numpy(value)
+
+    monkeypatch.setattr(ort.IOBinding, "bind_input", check_raw)
+    monkeypatch.setattr(ort.IOBinding, "bind_ortvalue_input", check_input)
+    monkeypatch.setattr(ort.InferenceSession, "run_with_iobinding", check_outputs)
+    monkeypatch.setattr(ort.OrtValue, "numpy", host_only)
+    engine = SpeechEngine(Settings().gpu_mem, kv_cache_size=256)
+    # Two compact voice prefixes and a single shared workspace.
+    assert len(addresses) == 3
+    seen.clear()
+    addresses.clear()
+    request = SpeechRequest(**(DATA | {"text": "Salom! Sizga qanday yordam beray?"}))
+    expected = list(engine.stream(request))
+    assert {"text_embeddings", "conditioning", "sequence", "latents", "next_step", "audio"} <= seen
+    assert len(expected[0]) == 1920 * 2
+    assert all(len(block) == 3 * 1920 * 2 for block in expected[1:-1])
+
+    # Cancelling a stream must leave the cached voice and decoder initial state intact.
+    partial = engine.stream(request)
+    assert next(partial) == expected[0]
+    partial.close()
+    assert list(engine.stream(request)) == expected
+    assert len(addresses) == 1
+
+
+def test_static_kv_matches_dynamic_after_growth_and_voice_switch() -> None:
+    text = (
+        "Bugun ertalab o‘quvchilar maktabga yig‘ilib ustozlariga yangi kitoblarini ko‘rsatishdi "
+        "va sayohat davomida ularni qanday taassurotlar kutayotganini birgalikda muhokama qilishdi "
+        "hamda o‘zlarining yangi do‘stlari haqida bir-birlariga qiziqarli hikoyalar aytib berishdi "
+        "va yoz kunlari oromgohga qaytishni rejalashtirishdi."
+    )
+    requests = [
+        SpeechRequest(**(DATA | {"text": text, "role": "narrator", "manner": "book"})),
+        SpeechRequest(**(DATA | {"voice": "m1"})),
+        SpeechRequest(**DATA),
+    ]
+    fraction = Settings().gpu_mem
+    dynamic = SpeechEngine(fraction, kv_cache_size=0)
+    expected = [list(dynamic.stream(request)) for request in requests]
+    del dynamic  # Release the model before allocating the second copy.
+
+    static = SpeechEngine(fraction, kv_cache_size=256)
+    for request, chunks in zip(requests, expected, strict=True):
+        assert list(static.stream(request)) == chunks
+    # This phrase crosses a capacity boundary during autoregressive decoding.
+    assert static._tts._tts._kv_cache._work.capacity > 256

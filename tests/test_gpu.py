@@ -3,7 +3,6 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
-import onnx
 import onnxruntime as ort
 import pytest
 from fastapi.testclient import TestClient
@@ -47,6 +46,7 @@ def test_streaming_flow_adds_noise_and_appends_frames(tmp_path: Path) -> None:
         pending = chunk
 
 
+@pytest.mark.usefixtures("settings_env")
 @pytest.mark.parametrize("value", [None, "", "0", "-0.1", "1.01", "NaN", "inf", "25%"])
 def test_gpu_mem_requires_a_fraction(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
     if value is None:

@@ -12,6 +12,7 @@ from gapiring.engine import PIECE, pocket_text, split_text
 from app.audio.encoder import encode_pcm
 from app.core.catalog import MODEL_NAME
 from app.core.gpu import cuda_session_options
+from app.core.kv_cache import StaticKVCache
 from app.errors import InvalidText
 from app.schemas import SpeechRequest
 
@@ -82,13 +83,18 @@ def prepare_text(payload: SpeechRequest) -> str:
 
 
 class SpeechEngine:
-    def __init__(self, gpu_mem: float) -> None:
+    def __init__(self, gpu_mem: float, kv_cache_size: int) -> None:
         options = cuda_session_options(gpu_mem)
         # Resolve the snapshot once so validation and inference use the same files.
         model_dir = gapiring.fetch("large", precision="full") / "large"
         declared_voices = _check_bundle(model_dir)
         self._tts = Gapiring(
-            "large", path=model_dir, precision="full", normalize=None, session_options=options
+            "large",
+            path=model_dir,
+            precision="full",
+            normalize=None,
+            session_options=options,
+            kv_cache=StaticKVCache(kv_cache_size) if kv_cache_size else None,
         )
         self.voices = tuple(self._tts.voices)
         if set(self.voices) != declared_voices:

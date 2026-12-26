@@ -124,7 +124,7 @@ def test_required_files(model: FakeGapiring, model_dir: Path, missing: str) -> N
     else:
         path.unlink()
     with pytest.raises(FileNotFoundError) as error:
-        SpeechEngine(gpu_mem=1.0)
+        SpeechEngine(gpu_mem=1.0, kv_cache_size=1024)
     assert str(path) in str(error.value)
     assert model.loads == 0
 
@@ -132,7 +132,7 @@ def test_required_files(model: FakeGapiring, model_dir: Path, missing: str) -> N
 def test_inconsistent_model_data(model: FakeGapiring, model_dir: Path) -> None:
     model.voices = ("f1",)
     with pytest.raises(ValueError):
-        SpeechEngine(gpu_mem=1.0)
+        SpeechEngine(gpu_mem=1.0, kv_cache_size=1024)
     model.voices = ("f1", "m1")
     path = model_dir / "bundle.json"
     bundle = json.loads(path.read_text())
@@ -145,7 +145,7 @@ def test_inconsistent_model_data(model: FakeGapiring, model_dir: Path) -> None:
     ):
         path.write_text(json.dumps(bundle | {field: bad}))
         with pytest.raises(ValueError):
-            SpeechEngine(gpu_mem=1.0)
+            SpeechEngine(gpu_mem=1.0, kv_cache_size=1024)
     path.write_text(json.dumps(bundle))
     for bad_data in (
         np.zeros(10, np.float32),
@@ -154,7 +154,7 @@ def test_inconsistent_model_data(model: FakeGapiring, model_dir: Path) -> None:
     ):
         np.save(model_dir / "voices/m1.npy", bad_data)
         with pytest.raises(ValueError):
-            SpeechEngine(gpu_mem=1.0)
+            SpeechEngine(gpu_mem=1.0, kv_cache_size=1024)
 
 
 def test_health_during_warmup(model: FakeGapiring) -> None:
