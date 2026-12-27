@@ -1,0 +1,383 @@
+{
+  "measurement": "POST /v1/speech/stream",
+  "model": "Gapiring Large v2",
+  "precision": "full",
+  "pcm": {
+    "sample_rate": 24000,
+    "channels": 1,
+    "encoding": "pcm_s16le"
+  },
+  "model_files_sha256": {
+    "bundle.json": "8414bed89acefd9b5ac4404d277d858a38a98360e1e8bd8f25d20a2c9cbcfc07",
+    "tokenizer.json": "7f210615ab309434b398f8b0323d68215b244ecca692a81652ea0c67cd1c2b44",
+    "text_conditioner.onnx": "88a7f1db97613eb5d077ef590e7ea99bdcfe2a5842c148b36aeb6b01105fe4c9",
+    "flow_lm_main.onnx": "af61957b94df9118f1141932c43e3e5bfa12eb32e623693e8c44649ffb895510",
+    "flow_lm_flow.onnx": "b6b6b8c7506155038a78d116ab4a8ea650371786780eb1737b115cfceb14e163",
+    "mimi_decoder.onnx": "25c6bbbebaa9981fdbb1b9c0f471924dfabf45b0d9619959c63cdeeb63aefbb6",
+    "voices/f1.npy": "f9ffdd3b3e278dc2355839cd451b91fc0e30e70030fd4b7a23e3bf482b1e5015",
+    "voices/m1.npy": "6e49071d8c54a88e53310c38365b09c48d3094f689f39f135d6970f46fbf0b39"
+  },
+  "hardware": {
+    "cpu": "Intel Xeon Gold 6150 CPU @ 2.70GHz",
+    "cpu_logical_cores": 50,
+    "cpu_topology": "50 vCPUs visible to the server. Host physical core count not inferred.",
+    "gpu": "Tesla V100-PCIE-32GB",
+    "gpu_index": 1,
+    "vram_mib": 32768,
+    "driver": "570.211.01"
+  },
+  "software": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.8.0-149-generic",
+    "python": "3.11.16",
+    "packages": {
+      "onnxruntime-gpu": "1.26.0",
+      "onnx": "1.23.2",
+      "numpy": "2.4.6",
+      "tokenizers": "0.23.3",
+      "huggingface-hub": "2.8.0",
+      "nvidia-cuda-runtime-cu12": "12.8.90",
+      "nvidia-cudnn-cu12": "9.10.2.21",
+      "fastapi": "0.168.5",
+      "starlette": "1.11.2",
+      "pydantic": "2.14.4",
+      "uvicorn": "0.58.0",
+      "anyio": "4.16.0",
+      "httpx2": "2.18.2"
+    }
+  },
+  "gapiring": {
+    "version": "0.2.1",
+    "sdist_sha256": "f56c5372cc9d250c7193362baa2eb610765d0164e380b3dc9f0ff68fd599b4f7",
+    "source": "https://files.pythonhosted.org/packages/source/g/gapiring/gapiring-0.2.1.tar.gz",
+    "patch_for_gpu_and_final": "patches/gapiring-0.2.1.patch",
+    "cpu_patched": false
+  },
+  "server_commits": {
+    "cpu": "dbb9edf756c5dade30e7f9e78d8413894a223443",
+    "gpu": "378249490511ad583b2b6f625323b0fbc455490e",
+    "final": "5f0f24f8d7f6ca30c68e26b4fe2658719f4512d1"
+  },
+  "scenarios": [
+    {
+      "version": "gpu",
+      "provider": "CUDAExecutionProvider",
+      "slots": 1,
+      "clients": [
+        1,
+        8,
+        16
+      ]
+    },
+    {
+      "version": "final",
+      "provider": "CUDAExecutionProvider",
+      "slots": 8,
+      "clients": [
+        1,
+        8,
+        16
+      ]
+    },
+    {
+      "version": "final",
+      "provider": "CUDAExecutionProvider",
+      "slots": 1,
+      "clients": [
+        8
+      ]
+    },
+    {
+      "version": "cpu",
+      "provider": "CPUExecutionProvider",
+      "slots": 1,
+      "clients": [
+        1,
+        8
+      ]
+    }
+  ],
+  "server": {
+    "uvicorn_workers": 1,
+    "loop": "asyncio",
+    "access_log": false,
+    "api_key_header_versions": [
+      "final"
+    ],
+    "buffer_size": 4,
+    "gpu_mem_fraction": 1,
+    "kv_cache_size_gpu": 1024,
+    "seed": 0,
+    "ort_intra_op_threads": 2,
+    "ort_inter_op_threads": 1,
+    "thread_environment": {
+      "OMP_NUM_THREADS": "2",
+      "MKL_NUM_THREADS": "2",
+      "OPENBLAS_NUM_THREADS": "2",
+      "NUMEXPR_NUM_THREADS": "2",
+      "RAYON_NUM_THREADS": "2"
+    },
+    "isolation": "Private Linux network, PID, mount and IPC namespaces. Loopback only. GPU 1 selected by UUID. CUDA device count, UUID and PCI address checked inside each GPU server. Landlock limits GPU device access to /dev/nvidia1 and the required driver control nodes. Client and CPU server have no visible GPUs.",
+    "gpu_device_check": "Each GPU run required the same UUID at nvidia-smi index 1, no compute clients and 0 MiB used before starting. Each GPU process verified that exactly one CUDA device was visible, matching both the expected UUID and PCI address. Logical cuda:0 was physical GPU 1.",
+    "notes": "ONNX Runtime CUDAExecutionProvider with default CPU fallback for some operators. CUDA provider required by both GPU versions. CPU baseline uses only CPUExecutionProvider."
+  },
+  "load": {
+    "transport": "localhost HTTP/1.1",
+    "mode": "closed loop",
+    "connections_per_client": 1,
+    "trials": 3,
+    "requests_per_trial": 24,
+    "client": "httpx2.AsyncClient",
+    "keepalive_expiry_s": 180,
+    "timeout_s": 180,
+    "dispatch": "One shared queue in the listed order. Each client takes its next case immediately after the previous stream closes. No requests are added once the 24 cases have been dispatched.",
+    "concurrency": "Maximum clients, not a constant number of requests in flight. At 16 clients there are 16 initial requests and 8 replacements in each trial.",
+    "warmup_case_ids_1_client": [
+      3,
+      4,
+      7,
+      8
+    ],
+    "warmup_case_ids_8_clients": [
+      3,
+      4,
+      7,
+      8,
+      1,
+      2,
+      5,
+      6
+    ],
+    "warmup_case_ids_16_clients": [
+      3,
+      4,
+      7,
+      8,
+      1,
+      2,
+      5,
+      6,
+      3,
+      4,
+      7,
+      8,
+      1,
+      2,
+      5,
+      6
+    ],
+    "trial_case_ids": {
+      "1": [
+        5,
+        2,
+        8,
+        11,
+        9,
+        6,
+        1,
+        10,
+        7,
+        12,
+        11,
+        4,
+        6,
+        9,
+        3,
+        12,
+        7,
+        10,
+        4,
+        3,
+        8,
+        5,
+        1,
+        2
+      ],
+      "2": [
+        1,
+        11,
+        6,
+        5,
+        5,
+        9,
+        3,
+        2,
+        8,
+        2,
+        7,
+        10,
+        3,
+        11,
+        9,
+        1,
+        4,
+        7,
+        4,
+        6,
+        12,
+        8,
+        12,
+        10
+      ],
+      "3": [
+        1,
+        2,
+        11,
+        5,
+        9,
+        12,
+        3,
+        5,
+        2,
+        8,
+        10,
+        9,
+        1,
+        10,
+        4,
+        4,
+        11,
+        3,
+        6,
+        8,
+        6,
+        7,
+        7,
+        12
+      ]
+    },
+    "warmup_excluded": true
+  },
+  "cases": {
+    "1": {
+      "text": "Rahmat, yaxshi.",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "2": {
+      "text": "Rahmat, yaxshi.",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "3": {
+      "text": "Salom! Sizga qanday yordam beray?",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "4": {
+      "text": "Salom! Sizga qanday yordam beray?",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "5": {
+      "text": "Buyurtmangiz tayyor. Uni bugun olib ketishingiz mumkin.",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "6": {
+      "text": "Buyurtmangiz tayyor. Uni bugun olib ketishingiz mumkin.",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "7": {
+      "text": "Telefon raqamingizni yana bir marta aytib bera olasizmi?",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "8": {
+      "text": "Telefon raqamingizni yana bir marta aytib bera olasizmi?",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "9": {
+      "text": "Ertaga ertalab Toshkentdan Samarqandga jo‘naydigan poyezdga ikkita chipta kerak.",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "10": {
+      "text": "Ertaga ertalab Toshkentdan Samarqandga jo‘naydigan poyezdga ikkita chipta kerak.",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "11": {
+      "text": "Arizangizni qabul qildik. Mutaxassisimiz bugun siz bilan bog‘lanadi va savollaringizga javob beradi.",
+      "voice": "f1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    },
+    "12": {
+      "text": "Arizangizni qabul qildik. Mutaxassisimiz bugun siz bilan bog‘lanadi va savollaringizga javob beradi.",
+      "voice": "m1",
+      "role": "assistant",
+      "manner": "warm",
+      "serious": false,
+      "hesitant": false,
+      "normalize": "literary"
+    }
+  },
+  "timings": {
+    "clock": "time.perf_counter_ns",
+    "origin": "start of first measured request in the same trial",
+    "start_ns": "before client.stream",
+    "first_ns": "first non-empty PCM bytes received by client",
+    "end_ns": "response stream fully consumed and closed",
+    "ttfa_ms": "(first_ns - start_ns) / 1e6",
+    "elapsed_s": "(end_ns - start_ns) / 1e9",
+    "audio_s": "pcm_bytes / 48000",
+    "rtf": "elapsed_s / audio_s",
+    "trial_wall_s": "(max(end_ns) - min(start_ns)) / 1e9",
+    "audio_s_per_s": "sum(audio_s) / sum(trial_wall_s) across three trials of the same scenario",
+    "percentiles": "linear interpolation at (N - 1) * p for all 72 requests in a scenario"
+  },
+  "model_hub_revision": "islomov/gapi-uz-gapiring-v2@6d66dbee4024c3a04b0ef7c74f035ff06251d758",
+  "comparison_reference": {
+    "protocol_sha256": "14252ffa3fa4374e0def760f21ff1860ddecb4d0e7b6d5216aa8f1b64d6e745d",
+    "changes": "Server hardware and OS, 8 instead of 4 slots and main clients, 16 instead of 8 clients for overload. BUFFER_SIZE remains 4. Same revisions, model hashes, cases and trial sequences."
+  },
+  "timezone": "UTC+05:00",
+  "run_order": "Scenarios run sequentially in the order listed, one fresh server per scenario, client counts in listed order. A new pool is warmed up before the three timed trials at each client count.",
+  "measurement_date": "2026-12-27"
+}

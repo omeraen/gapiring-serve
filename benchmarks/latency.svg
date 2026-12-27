@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="528" viewBox="0 0 960 528" role="img" aria-labelledby="title">
+<title id="title">Time to first PCM chunk</title>
+<style>
+text { font: 19px Arial, "Liberation Sans", sans-serif; font-variant-numeric: tabular-nums; fill: #1c2b40 }
+.title { font-size: 26px; font-weight: bold }
+.value { font-weight: bold }
+.number { paint-order: stroke; stroke: #f8fafc; stroke-width: 6px; stroke-linejoin: round }
+.muted { fill: #52637a }
+.bg { fill: #f8fafc }
+.border { stroke: #d8e0e9 }
+.grid { stroke: #dbe3ec }
+.base { stroke: #99a9bb }
+.cpu { fill: #8092a9 }
+.gpu { fill: #4e69c4 }
+.one { fill: #9162c1 }
+.eight { fill: #008672 }
+@media (prefers-color-scheme: dark) {
+  text { fill: #edf3fa }
+  .muted { fill: #b1c1d3 }
+  .number { stroke: #101820 }
+  .bg { fill: #101820 }
+  .border, .grid { stroke: #2d3c4f }
+  .base { stroke: #5a6f86 }
+  .cpu { fill: #8396ae }
+  .gpu { fill: #829eff }
+  .one { fill: #be97f0 }
+  .eight { fill: #37cfac }
+}
+</style>
+<rect x="0.5" y="0.5" width="959.0" height="527.0" rx="16" class="bg border"/>
+<text x="32.0" y="45" text-anchor="start" class="title">Time to first PCM chunk</text>
+<text x="32.0" y="78" text-anchor="start" class="muted">Milliseconds · logarithmic scale</text>
+<path d="M376.0 99L376.0 478" class="grid"/>
+<text x="376.0" y="504" text-anchor="middle" class="muted">10</text>
+<path d="M504.0 99L504.0 478" class="grid"/>
+<text x="504.0" y="504" text-anchor="middle" class="muted">100</text>
+<path d="M632.0 99L632.0 478" class="grid"/>
+<text x="632.0" y="504" text-anchor="middle" class="muted">1,000</text>
+<path d="M760.0 99L760.0 478" class="grid"/>
+<text x="760.0" y="504" text-anchor="middle" class="muted">10,000</text>
+<path d="M888.0 99L888.0 478" class="grid"/>
+<text x="888.0" y="504" text-anchor="middle" class="muted">100,000</text>
+<text x="32.0" y="166" text-anchor="start" class="value">1 client</text>
+<rect x="167.0" y="116.0" width="12.0" height="12.0" rx="3" class="cpu"/>
+<text x="189.0" y="128" text-anchor="start" class="label">Gapiring · CPU</text>
+<text x="585.8" y="128" text-anchor="end" class="muted number">512</text>
+<rect x="594.8" y="120.5" width="19.0" height="3.0" rx="0" class="cpu"/>
+<rect x="593.3" y="116.0" width="3.0" height="12.0" rx="1" class="cpu"/>
+<circle cx="613.8" cy="122" r="5" class="cpu"/>
+<text x="624.8" y="128" text-anchor="start" class="value number">721</text>
+<rect x="167.0" y="154.0" width="12.0" height="12.0" rx="3" class="gpu"/>
+<text x="189.0" y="166" text-anchor="start" class="label">CUDA · no batching</text>
+<text x="441.6" y="166" text-anchor="end" class="muted number">38</text>
+<rect x="450.6" y="158.5" width="7.1" height="3.0" rx="0" class="gpu"/>
+<rect x="449.1" y="154.0" width="3.0" height="12.0" rx="1" class="gpu"/>
+<circle cx="457.7" cy="160" r="5" class="gpu"/>
+<text x="468.7" y="166" text-anchor="start" class="value number">43</text>
+<rect x="167.0" y="192.0" width="12.0" height="12.0" rx="3" class="eight"/>
+<text x="189.0" y="204" text-anchor="start" class="label">Serve · 8 slots</text>
+<text x="437.6" y="204" text-anchor="end" class="muted number">36</text>
+<rect x="446.6" y="196.5" width="14.6" height="3.0" rx="0" class="eight"/>
+<rect x="445.1" y="192.0" width="3.0" height="12.0" rx="1" class="eight"/>
+<circle cx="461.2" cy="198" r="5" class="eight"/>
+<text x="472.2" y="204" text-anchor="start" class="value number">46</text>
+<path d="M32.0 228L928.0 228" class="grid"/>
+<text x="32.0" y="321" text-anchor="start" class="value">8 clients</text>
+<rect x="167.0" y="252.0" width="12.0" height="12.0" rx="3" class="cpu"/>
+<text x="189.0" y="264" text-anchor="start" class="label">Gapiring · CPU</text>
+<text x="844.9" y="264" text-anchor="end" class="muted number">54,148</text>
+<rect x="853.9" y="256.5" width="8.4" height="3.0" rx="0" class="cpu"/>
+<rect x="852.4" y="252.0" width="3.0" height="12.0" rx="1" class="cpu"/>
+<circle cx="862.3" cy="258" r="5" class="cpu"/>
+<text x="873.3" y="264" text-anchor="start" class="value number">62,993</text>
+<rect x="167.0" y="290.0" width="12.0" height="12.0" rx="3" class="gpu"/>
+<text x="189.0" y="302" text-anchor="start" class="label">CUDA · no batching</text>
+<text x="706.3" y="302" text-anchor="end" class="muted number">4,473</text>
+<rect x="715.3" y="294.5" width="8.6" height="3.0" rx="0" class="gpu"/>
+<rect x="713.8" y="290.0" width="3.0" height="12.0" rx="1" class="gpu"/>
+<circle cx="723.9" cy="296" r="5" class="gpu"/>
+<text x="734.9" y="302" text-anchor="start" class="value number">5,219</text>
+<rect x="167.0" y="328.0" width="12.0" height="12.0" rx="3" class="one"/>
+<text x="189.0" y="340" text-anchor="start" class="label">Serve · 1 slot</text>
+<text x="701.4" y="340" text-anchor="end" class="muted number">4,099</text>
+<rect x="710.4" y="332.5" width="10.4" height="3.0" rx="0" class="one"/>
+<rect x="708.9" y="328.0" width="3.0" height="12.0" rx="1" class="one"/>
+<circle cx="720.8" cy="334" r="5" class="one"/>
+<text x="731.8" y="340" text-anchor="start" class="value number">4,938</text>
+<rect x="167.0" y="366.0" width="12.0" height="12.0" rx="3" class="eight"/>
+<text x="189.0" y="378" text-anchor="start" class="label">Serve · 8 slots</text>
+<text x="500.2" y="378" text-anchor="end" class="muted number">110</text>
+<rect x="509.2" y="370.5" width="28.6" height="3.0" rx="0" class="eight"/>
+<rect x="507.7" y="366.0" width="3.0" height="12.0" rx="1" class="eight"/>
+<circle cx="537.7" cy="372" r="5" class="eight"/>
+<text x="548.7" y="378" text-anchor="start" class="value number">183</text>
+<path d="M32.0 402L928.0 402" class="grid"/>
+<text x="32.0" y="457" text-anchor="start" class="value">16 clients</text>
+<rect x="167.0" y="426.0" width="12.0" height="12.0" rx="3" class="gpu"/>
+<text x="189.0" y="438" text-anchor="start" class="label">CUDA · no batching</text>
+<text x="736.7" y="438" text-anchor="end" class="muted number">7,732</text>
+<rect x="745.7" y="430.5" width="16.2" height="3.0" rx="0" class="gpu"/>
+<rect x="744.2" y="426.0" width="3.0" height="12.0" rx="1" class="gpu"/>
+<circle cx="761.9" cy="432" r="5" class="gpu"/>
+<text x="772.9" y="438" text-anchor="start" class="value number">10,339</text>
+<rect x="167.0" y="464.0" width="12.0" height="12.0" rx="3" class="eight"/>
+<text x="189.0" y="476" text-anchor="start" class="label">Serve · 8 slots</text>
+<text x="654.4" y="476" text-anchor="end" class="muted number">1,758</text>
+<rect x="663.4" y="468.5" width="19.9" height="3.0" rx="0" class="eight"/>
+<rect x="661.9" y="464.0" width="3.0" height="12.0" rx="1" class="eight"/>
+<circle cx="683.3" cy="470" r="5" class="eight"/>
+<text x="694.3" y="476" text-anchor="start" class="value number">2,515</text>
+<text x="792.0" y="47" text-anchor="end" class="muted number">p50</text>
+<rect x="801.0" y="39.5" width="59.0" height="3.0" rx="0" class="eight"/>
+<rect x="799.5" y="35.0" width="3.0" height="12.0" rx="1" class="eight"/>
+<circle cx="860.0" cy="41" r="5" class="eight"/>
+<text x="871.0" y="47" text-anchor="start" class="value number">p95</text>
+</svg>
