@@ -12,7 +12,16 @@ from gapiring.engine import split_text
 from app.core.engine import SpeechEngine
 from app.main import app
 
-from .conftest import CHUNKS, DATA, POSTS, Audio, FakeGapiring, check_error, wait_ready
+from .conftest import (
+    CHUNKS,
+    DATA,
+    POSTS,
+    Audio,
+    FakeGapiring,
+    authenticated_client,
+    check_error,
+    wait_ready,
+)
 
 
 def test_normalization(
@@ -167,11 +176,13 @@ def test_health_during_warmup(model: FakeGapiring) -> None:
         yield from CHUNKS
 
     model.generate = warmup
-    with TestClient(app) as client:
+    with authenticated_client() as client:
         try:
             assert entered.wait(timeout=3)
             assert client.get("/health").json() == {"status": "ok"}
             for path in POSTS:
+                unauthorized = client.post(path, content=b"{", headers={"X-API-Key": "wrong"})
+                check_error(unauthorized, 401, "invalid_api_key")
                 check_error(client.post(path, json=DATA), 503, "model_unavailable")
                 check_error(client.post(path, content=b"{"), 503, "model_unavailable")
             for path in ("/v1/voices", "/v1/capabilities"):
@@ -191,7 +202,7 @@ def test_failed_warmup(model: FakeGapiring) -> None:
         return iter(())
 
     model.generate = empty
-    with TestClient(app) as client:
+    with authenticated_client() as client:
         assert failed.wait(timeout=3)
         check_error(client.get("/v1/voices"), 503, "model_unavailable")
         assert client.get("/health").status_code == 200
@@ -228,7 +239,7 @@ def test_shutdown_during_initialization(model: FakeGapiring) -> None:
         yield from CHUNKS
 
     model.generate = warmup
-    with TestClient(app) as client:
+    with authenticated_client() as client:
         assert entered.wait(3)
         assert client.get("/health").status_code == 200
         timer = threading.Timer(0.05, release.set)

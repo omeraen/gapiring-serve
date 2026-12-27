@@ -7,8 +7,11 @@ from typing import Any
 import gapiring
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from .conftest import DATA, POSTS, FakeGapiring, check_error
+from app.config import Settings
+
+from .conftest import DATA, POSTS, TEST_API_KEY, FakeGapiring, check_error
 
 EXAMPLES = (
     DATA,
@@ -22,6 +25,42 @@ EXAMPLES = (
         "serious": True,
     },
 )
+
+
+@pytest.mark.usefixtures("settings_env")
+def test_api_key_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("API_KEY")
+    with pytest.raises(ValidationError, match="api_key"):
+        Settings(_env_file=None)
+    for key in ("", "with space", "key\n", "ключ"):
+        monkeypatch.setenv("API_KEY", key)
+        with pytest.raises(ValidationError, match="api_key"):
+            Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [(), ("wrong-key",), (TEST_API_KEY, TEST_API_KEY)],
+    ids=["missing", "wrong", "duplicate"],
+)
+def test_invalid_api_key(client: TestClient, model: FakeGapiring, keys: tuple[str, ...]) -> None:
+    del client.headers["X-API-Key"]
+    headers = [("X-API-Key", key) for key in keys]
+    for path in ("/health", "/v1/voices", "/v1/capabilities", *POSTS):
+        if path in POSTS:
+            response = client.post(path, json=DATA, headers=headers)
+        else:
+            response = client.get(path, headers=headers)
+        check_error(response, 401, "invalid_api_key")
+        assert response.headers["WWW-Authenticate"] == "APIKey"
+        assert TEST_API_KEY not in response.text
+    assert not model.calls
+
+
+def test_public_docs(client: TestClient) -> None:
+    del client.headers["X-API-Key"]
+    for path in ("/docs", "/openapi.json"):
+        assert client.get(path).status_code == 200
 
 
 @pytest.mark.parametrize("path", POSTS)
@@ -150,13 +189,21 @@ def test_examples_and_audio(
 def test_openapi(client: TestClient) -> None:
     spec = client.get("/openapi.json").json()
     schemas = spec["components"]["schemas"]
+    assert spec["components"]["securitySchemes"]["API_KEY"] == {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+    }
     assert set(spec["paths"]) == {"/health", "/v1/voices", "/v1/capabilities", *POSTS}
     for path, operations in spec["paths"].items():
         method = "post" if path in POSTS else "get"
         assert list(operations) == [method]
         op = operations[method]
         assert not op.get("parameters")
+        assert op["security"] == [{"API_KEY": []}]
         responses = op["responses"]
+        challenge = responses["401"]["headers"]["WWW-Authenticate"]
+        assert challenge["required"] and challenge["schema"]["const"] == "APIKey"
         if method == "post":
             body = op["requestBody"]
             assert body["required"] and list(body["content"]) == ["application/json"]
@@ -167,7 +214,7 @@ def test_openapi(client: TestClient) -> None:
             assert schema["properties"]["manner"]["type"] == "string"
             assert "default" not in schema["properties"]["manner"]
             assert schema["additionalProperties"] is False
-            assert set(responses) == {"200", "400", "415", "422", "500", "503"}
+            assert set(responses) == {"200", "400", "401", "415", "422", "500", "503"}
             mime = "audio/wav" if path == POSTS[0] else "application/octet-stream"
             assert responses["200"]["content"] == {
                 mime: {"schema": {"type": "string", "format": "binary"}}
@@ -188,8 +235,11 @@ def test_openapi(client: TestClient) -> None:
             actual = client.post(path, json=DATA)
         else:
             assert "requestBody" not in op
-            assert set(responses) == ({"200"} if path == "/health" else {"200", "503"})
+            assert set(responses) == (
+                {"200", "401"} if path == "/health" else {"200", "401", "503"}
+            )
             actual = client.get(path)
+        assert actual.status_code == 200
         for status, response in responses.items():
             assert "X-Request-ID" in response["headers"]
             if status != "200":

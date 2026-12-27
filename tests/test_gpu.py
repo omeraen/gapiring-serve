@@ -5,16 +5,14 @@ from unittest.mock import Mock
 import numpy as np
 import onnxruntime as ort
 import pytest
-from fastapi.testclient import TestClient
 from gapiring.engine import _streaming_flow
 from onnx import TensorProto, helper
 from pydantic import ValidationError
 
 from app.config import Settings
 from app.core import gpu
-from app.main import app
 
-from .conftest import FakeGapiring, wait_ready
+from .conftest import FakeGapiring, authenticated_client, wait_ready
 
 
 def test_streaming_flow_adds_noise_and_appends_frames(tmp_path: Path) -> None:
@@ -74,7 +72,7 @@ def test_gpu_mem_applied_before_model_load(
     monkeypatch.setattr(
         gpu, "_register_arena", lambda limit: allocations.append((limit, model.loads))
     )
-    with TestClient(app) as client:
+    with authenticated_client() as client:
         wait_ready(client)
     assert allocations == [(expected, 0)]
 

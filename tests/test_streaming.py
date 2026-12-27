@@ -22,6 +22,7 @@ from app.main import app
 from app.schemas import SpeechRequest
 
 from .conftest import (
+    AUTH_HEADERS,
     CHUNKS,
     DATA,
     POSTS,
@@ -150,7 +151,7 @@ def pending_post(
                 "POST",
                 path,
                 json.dumps(DATA | {"text": text}),
-                {"Content-Type": "application/json"},
+                {"Content-Type": "application/json", **AUTH_HEADERS},
             )
             assert entered.wait(3)
             yield conn

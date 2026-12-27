@@ -20,6 +20,8 @@ from app.config import get_settings
 from app.core.kv_cache import BatchedKVCache
 from app.main import app
 
+TEST_API_KEY = "test-api-key"
+AUTH_HEADERS = {"X-API-Key": TEST_API_KEY}
 DATA: dict[str, Any] = {
     "text": "Salom!",
     "voice": "f1",
@@ -107,7 +109,8 @@ def model_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def clear_settings_cache() -> Iterator[None]:
+def isolate_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("API_KEY", TEST_API_KEY)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -143,12 +146,21 @@ def wait_until(condition: Callable[[], bool], timeout: float = 5) -> None:
 
 
 def wait_ready(client: httpx.Client, timeout: float = 5) -> None:
-    wait_until(lambda: client.get("/v1/voices").status_code == 200, timeout)
+    def ready() -> bool:
+        response = client.get("/v1/voices")
+        assert response.status_code in (200, 503), response.text
+        return response.status_code == 200
+
+    wait_until(ready, timeout)
+
+
+def authenticated_client() -> TestClient:
+    return TestClient(app, headers=AUTH_HEADERS.copy())
 
 
 @pytest.fixture
 def client(model: FakeGapiring) -> Iterator[TestClient]:
-    with TestClient(app) as client:
+    with authenticated_client() as client:
         wait_ready(client)
         assert model.loads == 1
         assert [options["voice"] for _, options in model.calls] == ["f1", "m1"]
@@ -169,7 +181,10 @@ def live_server() -> Generator[httpx.Client, None, None]:
         try:
             wait_until(lambda: server.started)
             with httpx.Client(
-                base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30
+                base_url=f"http://127.0.0.1:{port}",
+                headers=AUTH_HEADERS,
+                trust_env=False,
+                timeout=30,
             ) as client:
                 yield client
         finally:
